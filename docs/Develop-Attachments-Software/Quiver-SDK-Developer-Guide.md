@@ -1,63 +1,76 @@
 # Quiver SDK Developer Guide
 
-**Version:** April 2026
+**Version:** December 2026. Matches [Quiver Hub v0.0.2](https://github.com/Pan-Robotics/Arrow-Quiver-Hub/releases/tag/v0.0.2) and its companion suite.
 
 ---
 
 ## 1. System Overview
 
-Quiver Hub is a cloud-hosted web application that provides real-time visualization, remote management, and data logging for UAV operations. The companion computer (Raspberry Pi) runs Python services that bridge the flight controller, payload devices, and Hub over HTTPS and WebSocket. Operators interact through the Hub web UI; the companion computer handles all local hardware communication and data forwarding autonomously.
+Quiver Hub is the Quiver's ground station and data-pipeline platform. It runs **locally on the operator's laptop** as a web app (`http://localhost:3000`, desktop launchers for Linux and Windows). It uses an embedded SQLite database and local file storage, and needs no cloud account or external service. The companion computer (a Raspberry Pi) runs Python services that connect the flight controller, the payloads and the Hub. Operators work in the Hub UI, and the companion handles all local hardware communication.
 
-The system supports five concurrent data pipelines: telemetry (MAVLink + UAVCAN), point cloud (LiDAR), camera (WebRTC via go2rtc), FC logs and OTA firmware, and custom payload apps. Each pipeline has a dedicated companion service, REST endpoint, and WebSocket broadcast channel.
+The system runs these pipelines side by side, each with its own companion service, REST endpoint or job type, and live Socket.IO channel:
+
+| Pipeline | Companion service | Hub app |
+|---|---|---|
+| Telemetry (MAVLink + DroneCAN battery) | `telemetry-forwarder` (+ `hublink` in pull mode) | Flight Telemetry |
+| Mission planning and flight commands | `mission-planner` | Mission Planner |
+| Camera video and gimbal | `go2rtc`, `camera-stream`, `siyi-camera` | Camera Feed |
+| FC logs, firmware, diagnostics, remote logs | `logs-ota` | Logs & OTA |
+| Point cloud (LiDAR) | external relay | RPLidar Terrain Mapping |
+| Custom payload apps | your relay script | App Builder apps |
+
+All MAVSDK services reach the FC through one shared link held by `mavlink-router`.
 
 ---
 
 ## 2. Architecture
 
 ```
-┌─────────────────────────────────────────────────────────────────┐
-│                        QUIVER HUB (Cloud)                       │
-│  React UI · tRPC · REST API · Socket.IO · S3 · TiDB            │
-└──────────────────────────┬──────────────────────────────────────┘
-                           │ HTTPS / WSS (cellular or WiFi)
-┌──────────────────────────┴──────────────────────────────────────┐
-│              COMPANION COMPUTER  (Raspberry Pi)                  │
-│  192.168.144.49                                                  │
-│                                                                  │
-│  Services:                                                       │
-│    raspberry_pi_client.py   — Job polling & file delivery        │
-│    telemetry_forwarder.py   — MAVLink + UAVCAN → Hub            │
-│    logs_ota_service.py      — FC logs, OTA, diagnostics          │
-│    camera_stream_service.py — go2rtc + Tailscale stream mgmt     │
-│    siyi_camera_controller.py— Gimbal control (SIYI UDP SDK)      │
-│                                                                  │
-│  Connects to FC via Ethernet (MAVLink) and CAN bus (DroneCAN)    │
-└──────────┬──────────────────────────────┬───────────────────────┘
-           │ Ethernet                     │ CAN bus
-┌──────────┴──────────┐     ┌─────────────┴───────────────────────┐
-│  FLIGHT CONTROLLER  │     │  PAYLOAD PORTS (C1 / C2 / C3)       │
-│  192.168.144.51     │     │  Ethernet: 192.168.144.100–.199     │
-│  ArduPilot + Lua    │     │  CAN: DroneCAN protocol             │
-│  net_webserver.lua  │     │  Sensors, cameras, actuators        │
-│  (port 8080)        │     └─────────────────────────────────────┘
-└─────────────────────┘
+┌──────────────────────────────────────────────────────────────────┐
+│          QUIVER HUB  (operator laptop, Linux or Windows)          │
+│  React UI · tRPC · REST API · Socket.IO · SQLite · ./data/storage │
+└───────────────┬───────────────────────────────▲──────────────────┘
+   pull mode:   │ Hub dials HubLink :8765         │ jobs, log uploads, camera
+   (tailnet)    ▼                                 │ registration (HTTP, tailnet)
+┌──────────────────────────────────────────────────────────────────┐
+│          COMPANION COMPUTER  (Raspberry Pi)  192.168.144.49       │
+│                                                                    │
+│  hublink              pull-mode stream service, control lease      │
+│  telemetry-forwarder  MAVLink + DroneCAN → HubLink (or → Hub)      │
+│  quiver-hub-client    file delivery / config jobs                  │
+│  logs-ota             FC logs, firmware, diagnostics, remote logs  │
+│  mission-planner      mission upload, arm, start, pause, RTL       │
+│  siyi-camera          camera functions (SIYI SDK, UDP)             │
+│  go2rtc, camera-stream RTSP → WebRTC, stream registration          │
+│  mavlink-router       ONE link to the FC, shared over local UDP    │
+│                       (udpout://127.0.0.1:14550 for each service)  │
+└───────┬──────────────────────────┬────────────────────┬──────────┘
+        │ Ethernet: MAVLink TCP    │ CAN bus            │ Ethernet
+        │ :5760, HTTP :8080        │ (DroneCAN)         │
+┌───────┴────────────┐   ┌─────────┴──────────┐   ┌─────┴─────────────────┐
+│ FLIGHT CONTROLLER  │   │ DroneCAN nodes     │   │ PAYLOADS / CAMERA     │
+│ 192.168.144.51     │   │ GPS, smart battery,│   │ .100–.199 payloads    │
+│ ArduPilot          │   │ Remote ID, CubeNode│   │ .25 SIYI A8 mini      │
+│ net_webserver_put  │   └────────────────────┘   └───────────────────────┘
+│ .lua (port 8080)   │── serial (mount driver) ──▶ gimbal pointing
+└────────────────────┘
 ```
 
 ---
 
 ## 3. Network Configuration
 
-The Quiver network is flat — no DHCP runs on the Pi (Siyi firmware conflicts with DHCP servers). All IPs are static on the `192.168.144.0/24` subnet.
+The Quiver network is flat. No DHCP runs on the Pi, because SIYI firmware conflicts with DHCP servers. All IPs are static on the `192.168.144.0/24` subnet. The Pi, the CubeNode and every Ethernet device that the Pi must reach (camera, SIYI air unit, payloads) need to share one Ethernet segment, e.g. through the integrated switch.
 
 ### Reserved Addresses (Do Not Use)
 
 | IP | Device |
 |---|---|
-| 192.168.144.11 | Siyi air unit |
-| 192.168.144.12 | Siyi ground unit |
-| 192.168.144.20 | Android GCS (Siyi reserved) |
-| 192.168.144.25 | Siyi A8 Mini camera |
-| 192.168.144.60 | Siyi camera reserved |
+| 192.168.144.11 | SIYI air unit |
+| 192.168.144.12 | SIYI ground unit |
+| 192.168.144.20 | Android GCS (SIYI reserved) |
+| 192.168.144.25 | SIYI A8 mini camera |
+| 192.168.144.60 | SIYI camera reserved |
 | 192.168.144.49 | Raspberry Pi (companion computer) |
 | 192.168.144.50 | CubeNode ETH adapter (the FC's PPP gateway) |
 | 192.168.144.51 | Flight controller |
@@ -76,274 +89,321 @@ Developer-assigned static range: `192.168.144.100` – `192.168.144.199`
 
 | Path | Protocol | Details |
 |---|---|---|
-| Companion → Hub | HTTPS + WSS | REST API, Socket.IO (cellular/WiFi) |
-| Companion → FC | Ethernet (MAVLink) | `192.168.144.51`, also CAN bus for DroneCAN |
-| Companion → FC Web Server | HTTP | `http://192.168.144.51:8080` (net_webserver.lua, FC log access) |
-| Companion → Payloads | Ethernet | `192.168.144.100–.199` via integrated switch |
-| Companion → Siyi Camera | Ethernet | `192.168.144.25` (RTSP stream + UDP SDK) |
-| Mission Planner → FC | TCP (MAVLink) | `192.168.144.51:5760`, the FC's `NET_P1` server, from any host on the drone subnet: a laptop on the wired drone net, a laptop on the SIYI ground network (or UDP `192.168.144.12:19856` through the SIYI ground unit), or remote over Tailscale through the Pi (Initial Configuration Guide §16.6) |
-| Mission Planner → FC | RF telemetry | 915 MHz / 433 MHz radio (MAVLink), only if one is installed. The first units carry none; their RC link (SIYI HM30) carries telemetry on `SERIAL1` at 115200 |
+| Hub → Companion | WebSocket (HubLink) | Pull mode: the Hub dials `hublink` on the Pi's tailnet address, port `8765` |
+| Companion → Hub | HTTP + Socket.IO | Jobs, log and firmware transfers, diagnostics, camera registration, at the Hub's **tailnet** address (or drone-subnet address on the bench) |
+| Companion → FC | MAVLink over TCP | `192.168.144.51:5760` (the FC's `NET_P1` server), held by `mavlink-router` and shared with every companion service |
+| Companion → FC web server | HTTP | `http://192.168.144.51:8080` (`net_webserver_put.lua`: log listing and download) |
+| Companion → FC (CAN) | DroneCAN | `can0` at 1 Mbit/s; the telemetry forwarder is node 111 (110 and 125 are reserved for the Tattu battery bridge and BMS) |
+| Companion → payloads | Ethernet | `192.168.144.100–.199` via the integrated switch |
+| Companion → SIYI camera | Ethernet | `192.168.144.25`: RTSP `:8554`, SIYI SDK UDP `:37260` |
+| FC → gimbal | Serial | ArduPilot's SIYI mount driver (`MNT1_TYPE=8`) points the gimbal |
+| ArduPilot Mission Planner (GCS) → FC | TCP (MAVLink) | `192.168.144.51:5760` from any host on the drone subnet, or UDP `192.168.144.12:19856` through the SIYI ground unit, or remote over Tailscale through the Pi (Initial Configuration Guide §16.6). **The FC's TCP server accepts only two clients and the companion's router holds one**, so only one GCS can use this port at a time |
+| GCS → FC | RF telemetry | 915 MHz / 433 MHz radio (MAVLink), only if one is installed. The first units carry none; their RC link (SIYI HM30) carries telemetry on `SERIAL1` at 115200 |
+
+### Hub ↔ Drone Networking (Tailscale)
+
+In the field, the drone has its own 4G or Wi-Fi uplink, so the Hub and the drones share a **Tailscale tailnet**.
+- **Pull mode (default):** the drone runs HubLink, and Hubs dial into it. Many Hubs can watch one drone, but only the one holding the **control lease** can send commands.
+- **Drone to Hub:** the drone connects to the Hub only for jobs, file transfers and camera registration.
+- **Shared nodes:** if the drone and the Hub's laptop are in different Tailscale networks, node sharing works one way only. The Hub's machine must also be shared back to the drone's tailnet. Give the Pi the Hub's **tailnet IP** (e.g. `http://100.x.y.z:3000`), because MagicDNS names of shared-in machines don't resolve on the receiving side.
 
 ---
 
 ## 4. Companion Services
 
-All services run as systemd units, auto-restart on failure, and log to journald. Configuration lives in `$HOME/quiver/forwarder.env`.
+The whole suite installs and updates with one command served by the Hub (see §7). Every service is a systemd unit that restarts on failure and logs to journald. All services share one configuration file, **`~/quiver/.env`**. Full settings reference: [Quiver Hub companion_scripts/COMPANION_SERVICES.md](https://github.com/Pan-Robotics/Arrow-Quiver-Hub/blob/main/companion_scripts/COMPANION_SERVICES.md).
 
-### 4.1 Hub Client (`raspberry_pi_client.py`)
+The drone's job queue is shared by all companion services. **Each service claims only the job types it handles** and leaves the rest pending for the right service.
 
-Polls Hub for pending jobs every 5 seconds, executes them locally, reports completion. Uses mutex locking (`lockedBy` companion ID) to prevent double-execution across multiple companions.
+### 4.1 Hub Client (`raspberry_pi_client.py`, unit `quiver-hub-client`)
 
-**Job types:** `upload_file` (S3 → local path), `update_config` (JSON write), `restart_service` (systemd restart).
+Polls the Hub's job queue (5 s by default, backing off on errors), claims its own job types with a mutex (`lockedBy` companion ID), runs them and reports the result.
 
-```
-CLI: python3 raspberry_pi_client.py \
-       --server $QUIVER_HUB_URL --drone-id $DRONE_ID \
-       --api-key $API_KEY --poll-interval 5 --debug
-```
+**Job types:** `upload_file` (Hub file → approved data folder on the Pi) and `update_config` (write a bounded JSON file under the config folder). Remote writes are **off by default**. Enable them with `ALLOW_REMOTE_FILE_WRITES=true`.
 
-### 4.2 Telemetry Forwarder (`telemetry_forwarder.py`)
+### 4.2 Telemetry Forwarder (`telemetry_forwarder.py`, unit `telemetry-forwarder`)
 
-Three-thread architecture: MAVLink thread (MAVSDK async), UAVCAN thread (dronecan node), HTTP thread (POST at 10 Hz). Aggregates attitude, position, GPS, battery, flight mode, and armed status into a thread-safe dictionary and streams to Hub.
+Collects attitude, position, GPS, FC battery, flight mode and armed state (MAVSDK, through the router), plus DroneCAN `BatteryInfo` from smart batteries. It sends the result at 10 Hz:
+- **Pull mode:** to the local HubLink bridge (`TELEMETRY_HUB_URL=http://127.0.0.1:8765`), and Hubs pull from there.
+- **Push mode:** straight to `POST /api/rest/telemetry/ingest`.
 
 ```
-Flow: FC (MAVLink) ──┐
-                      ├→ TelemetryDict → HTTP Queue → POST /api/rest/telemetry/ingest
-      Battery (CAN) ──┘   (lock-protected)  (10 Hz)
+Flow: FC (MAVLink via router) ──┐
+                                 ├→ telemetry snapshot → HubLink (pull) or POST /telemetry/ingest (push)
+      Smart battery (DroneCAN) ──┘                       (10 Hz)
 ```
 
-### 4.3 Logs & OTA Service (`logs_ota_service.py`)
+- **Battery instance:** an FC with several battery monitors streams all of them. `FC_BATTERY_ID` selects the one reported as the main battery (MAVSDK id: 0 = `BATT_*`, 1 = `BATT2_*`). The forwarder logs every instance it sees at startup.
+- **DroneCAN node:** advertises OPERATIONAL, so the FC's DroneCAN pre-arm check passes.
+- **Garbled transfers:** a garbled CAN transfer (e.g. a dropped frame on a busy bus) is skipped instead of interrupting collection.
 
-Manages FC log discovery, download, upload, OTA firmware flashing, system diagnostics, and remote log streaming. Key classes:
+### 4.3 Logs & OTA Service (`logs_ota_service.py`, unit `logs-ota`)
 
 | Class | Role |
 |---|---|
-| `LogsOtaService` | Main orchestrator — starts all subsystems, manages Socket.IO connection |
-| `FCLogSyncer` | Background sync loop — discovers FC logs via HTTP (`net_webserver.lua` on port 8080), caches locally, three-tier resolution: local cache → HTTP → MAVFTP |
-| `DiagnosticsCollector` | Collects CPU/memory/disk/network stats + FC web server health check (HTTP HEAD ping), reports every cycle |
-| `HubClient` | REST/tRPC client for reporting log lists, progress, uploads, diagnostics |
-| `CompanionSocketManager` | Socket.IO connection for real-time job dispatch and log streaming |
+| `LogsOtaService` | Orchestrator: starts the subsystems, holds the Socket.IO connection |
+| `FCLogSyncer` | Lists FC logs over HTTP (`net_webserver_put.lua`, port 8080) every 60 s; downloads on request (local cache → HTTP → MAVLink FTP) |
+| `DiagnosticsCollector` | CPU, memory, disk, temperature, network, service states, and an FC web server health check (HTTP GET; the Lua server does not answer HEAD), every 10 s |
+| `HubClient` | REST/tRPC client for log lists, progress, uploads and diagnostics |
 
-**Job types:** `scan_fc_logs`, `download_fc_log`, `flash_firmware`.
+**Job types:** `scan_fc_logs`, `download_fc_log`, `flash_firmware` (see §10.4 for the firmware safety gate). FC log uploads use multipart (`/api/rest/logs/fc-upload-multipart`), falling back to base64 JSON (`/api/rest/logs/fc-upload`).
 
-**FC log upload:** Prefers multipart (`/api/rest/logs/fc-upload-multipart`) with automatic fallback to base64 JSON (`/api/rest/logs/fc-upload`).
+### 4.4 Mission Planner (`mission_planner.py`, unit `mission-planner`)
 
+Executes the Hub Mission Planner's jobs on the FC (§10.7).
+
+| Job | What it does |
+|---|---|
+| `upload_mission` | Writes the fence and rally stores first (if the plan has them), then the mission, then **reads the mission back** and reports success only if it matches. A refused fence leaves the FC's mission unchanged |
+| `arm_vehicle` | Arms; the FC's pre-arm checks still apply. A refusal includes the FC's own reasons (its `PreArm:` / `Arm:` messages) |
+| `start_mission` | Refuses unless the vehicle is armed and the FC holds exactly the expected plan, then switches to AUTO |
+| `pause_mission`, `rtl` | Hold / return to launch. Handled before all other jobs; RTL cancels a queued Arm, Start or Upload |
+
+Arm and Start expire on the Hub after 15 s and are never retried.
+
+### 4.5 MAVLink Router (`mavlink_router.py`, unit `mavlink-router`)
+
+Holds the single link to the FC (`MAVLINK_ROUTER_UPSTREAM`, e.g. `tcp://192.168.144.51:5760` or `serial:///dev/ttyAMA0:921600`) and serves every companion service on `127.0.0.1:14550` over UDP.
+- **Routing:** replies addressed to one system (command acknowledgments, mission protocol, MAVLink FTP) go only to the service that asked.
+- **Per-service identities:** each service runs its own `mavsdk_server` with its own gRPC port and MAVLink system ID. Telemetry uses 50051/245, logs-ota 50052/246, mission 50053/247 and the camera 251.
+
+### 4.6 Camera Services (`go2rtc`, `camera_stream_service.py`, `siyi_camera_controller.py`)
+
+- **`go2rtc`** converts the camera's RTSP stream to WebRTC.
+- **`camera-stream`** registers the stream with the Hub. `CAMERA_REGISTRATION=auto` (default) registers it **privately** at the Pi's tailnet address, or its drone-subnet address. Public Tailscale Funnel is opt-in (`CAMERA_REGISTRATION=funnel`).
+- **`siyi-camera`** bridges Hub camera commands:
+  - **Camera functions** (zoom, photo, record, status) go over the SIYI SDK by UDP (`192.168.144.25:37260`). The link is supervised and reconnects automatically.
+  - **Gimbal pointing** (rotate, set angles, centre, nadir) goes through the **flight controller** when ArduPilot drives the gimbal (`GIMBAL_CONTROL=fc`, the default). The controller sends `MAV_CMD_DO_GIMBAL_MANAGER_PITCHYAW`, so the RC sticks, missions and the Hub share ArduPilot's mount manager. Angles sent straight to the camera would be overridden by the FC within seconds.
+  - **SDK pointing:** use `GIMBAL_CONTROL=sdk` only when the FC has no mount configured (`MNT1_TYPE=0`).
+
+### 4.7 HubLink (`hublink_service.py`, unit `hublink`)
+
+The pull-mode stream service on `:8765`. Hubs subscribe with the drone's API key. One Hub at a time can hold the **control lease**, which allows typed payload commands from Drone Configuration. HubLink also publishes the drone's **capability manifest**. Wire protocol: [Quiver_Drone_Stream_Protocol.md](https://github.com/Pan-Robotics/Arrow-Quiver-Hub/blob/main/docs/architecture/Quiver_Drone_Stream_Protocol.md).
+
+### 4.8 FC Maintenance Tool (`fc_tool.py`)
+
+A command-line tool on the Pi (not a service) for maintaining the FC through the router. Writes refuse while the vehicle is armed, and `set` saves a full parameter backup to `~/fc-param-backups/` first.
+
+```bash
+cd ~/quiver
+python3 fc_tool.py prearm                             # the FC's own pre-arm failures
+python3 fc_tool.py backup                             # every parameter → ~/fc-param-backups/*.json
+python3 fc_tool.py get NET_P1_PROTOCOL AUTO_OPTIONS
+python3 fc_tool.py set AUTO_OPTIONS=2                 # backup, write, read back
+python3 fc_tool.py restore ~/fc-param-backups/<file>.json AUTO_OPTIONS
+python3 fc_tool.py reboot
+python3 fc_tool.py upload-script net_webserver_put.lua   # → /APM/scripts, CRC check, scripting restart
+python3 fc_tool.py scripts                            # list /APM/scripts
 ```
-CLI: python3 logs_ota_service.py \
-       --server $QUIVER_HUB_URL --drone-id $DRONE_ID \
-       --api-key $API_KEY --fc-webserver-url http://192.168.144.51:8080 \
-       --log-store-dir /var/lib/quiver/fc_logs --debug
-```
-
-### 4.4 Camera Stream Service (`camera_stream_service.py`)
-
-Manages go2rtc process lifecycle, Tailscale funnel for public WHEP access, and stream registration with Hub. Monitors Siyi camera availability and automatically adds or removes stream registrations.
-
-### 4.5 SIYI Camera Controller (`siyi_camera_controller.py`)
-
-Bridges Hub Socket.IO commands to the Siyi gimbal via UDP SDK (`192.168.144.25:37260`). Supports pan/tilt, zoom, photo capture, video record, and gimbal mode switching.
 
 ---
 
-## 5. Hub REST API — Complete Endpoint Reference
+## 5. Hub REST API: Complete Endpoint Reference
 
-All REST endpoints require the `x-api-key` header (API key generated in Hub Drone Configuration page) unless noted otherwise.
+Companion endpoints authenticate with **`api_key` and `drone_id` in the JSON body** (API keys are generated in Drone Configuration). Exceptions are noted in the tables.
 
 ### Core Data Pipelines
 
 | Method | Endpoint | Purpose |
 |---|---|---|
+| POST | `/api/rest/telemetry/ingest` | Ingest telemetry (push mode) |
 | POST | `/api/rest/pointcloud/ingest` | Ingest RPLidar point cloud scans |
-| POST | `/api/rest/telemetry/ingest` | Ingest MAVLink + UAVCAN telemetry |
-| POST | `/api/rest/payload/{appId}/ingest` | Ingest custom app payload data |
+| GET | `/api/rest/pointcloud/latest/{droneId}` | Latest scan (polling fallback) |
+| POST | `/api/rest/payload/{appId}/ingest` | Ingest custom-app payload data. **No API key**: any JSON body for an existing `appId` is accepted, so keep the Hub on a trusted network |
+
+### Drone Connection
+
+| Method | Endpoint | Purpose |
+|---|---|---|
+| GET / POST | `/api/rest/drone/connection` | Read or register the drone's data-plane mode (push/pull), tailnet host and stream port. The installer registers pull mode itself |
+| POST | `/api/rest/test-connection` | Validate an API key and drone ID |
+| GET | `/api/rest/health` | Health check (no auth) |
 
 ### Camera Pipeline
 
 | Method | Endpoint | Purpose |
 |---|---|---|
-| POST | `/api/rest/camera/status` | Report camera status/metadata |
+| POST | `/api/rest/camera/status` | Camera status and metadata |
 | POST | `/api/rest/camera/stream-register` | Register a WebRTC stream URL |
-| POST | `/api/rest/camera/stream-unregister` | Unregister a stream |
-| GET | `/api/rest/camera/stream-status/{droneId}` | Get stream status |
-| POST | `/api/rest/camera/whep-proxy/{droneId}` | WHEP signaling proxy for WebRTC playback |
+| POST | `/api/rest/camera/stream-unregister` | Remove a stream |
+| GET | `/api/rest/camera/stream-status/{droneId}` | Current stream |
+| POST | `/api/rest/camera/whep-proxy/{droneId}` | WHEP signalling relay to go2rtc |
 
 ### Logs & OTA Pipeline
 
 | Method | Endpoint | Purpose |
 |---|---|---|
-| POST | `/api/rest/logs/fc-list` | Report discovered FC log list |
-| POST | `/api/rest/logs/fc-progress` | Report download/upload progress |
-| POST | `/api/rest/logs/fc-upload` | Upload FC log (base64 JSON — legacy fallback) |
-| POST | `/api/rest/logs/fc-upload-multipart` | Upload FC log (multipart form — preferred) |
-| GET | `/api/rest/logs/fc-download/{logId}` | Download FC log to browser (session-auth, not API key) |
-| POST | `/api/rest/firmware/progress` | Report firmware flash progress |
-| POST | `/api/rest/diagnostics/report` | Report system diagnostics + FC web server health |
+| POST | `/api/rest/logs/fc-list` | Report the FC log list |
+| POST | `/api/rest/logs/fc-progress` | Download/upload progress |
+| POST | `/api/rest/logs/fc-upload` | Upload an FC log (base64 JSON fallback) |
+| POST | `/api/rest/logs/fc-upload-multipart` | Upload an FC log (multipart, preferred) |
+| GET | `/api/rest/logs/fc-download/{logId}` | Stream a stored log to the browser (operator UI; no API key) |
+| POST | `/api/rest/firmware/progress` | Firmware flash progress |
+| POST | `/api/rest/diagnostics/report` | Diagnostics and FC web server health |
+| POST | `/api/rest/flightlog/upload` | Upload a flight log for Flight Analytics |
 
-### Flight Analytics & System
+### Companion Installer (no auth)
 
 | Method | Endpoint | Purpose |
 |---|---|---|
-| POST | `/api/rest/flightlog/upload` | Upload flight log for analysis (browser-only) |
-| GET | `/api/rest/health` | Health check |
-| POST | `/api/rest/test-connection` | Test API key + drone connectivity |
+| GET | `/companion/install.sh` | The one-command installer |
+| GET | `/companion/manifest.json` | SHA-256 manifest of the suite |
+| GET | `/companion/files/*` | Suite files (LF line endings) |
 
-### tRPC Job Polling
+### tRPC Job Queue (`/api/trpc/<procedure>`)
 
 | Procedure | Purpose |
 |---|---|
-| `droneJobs.getPendingJobs` | Poll for pending jobs assigned to this drone |
-| `droneJobs.acknowledgeJob` | Lock a job for execution (mutex) |
-| `droneJobs.completeJob` | Report job success + result data |
-| `droneJobs.failJob` | Report job failure + error message |
+| `droneJobs.getPendingJobs` | Pending, unexpired jobs for this drone (`droneId`, `apiKey`); RTL and pause first |
+| `droneJobs.acknowledgeJob` | Claim a job (`droneId`, `apiKey`, `jobId`, `lockedBy`); fails if another companion holds it |
+| `droneJobs.completeJob` | Report the result (`droneId`, `apiKey`, `jobId`, `success`, `errorMessage`) |
+| `droneJobs.createJob` | Queue a job (`droneId`, `type`, `payload`) from the operator side |
+
+Job polling procedures authenticate with the drone's API key in the input. tRPC requests use the SuperJSON envelope: GET `?input={"json":{...}}`, or POST body `{"json":{...}}`.
 
 ---
 
 ## 6. WebSocket Events (Socket.IO)
 
-Connect to `wss://<hub-url>` with Socket.IO client. Events are organized by direction.
+Connect to the Hub's address with a Socket.IO client (WebSocket transport). Room subscriptions take the plain ID string, e.g. `socket.emit("subscribe", "quiver_001")`.
 
-### Client → Hub (Subscribe)
-
-| Event | Payload | Purpose |
-|---|---|---|
-| `subscribe` | `{droneId}` | Subscribe to a drone's data channels |
-| `unsubscribe` | `{droneId}` | Unsubscribe |
-| `subscribe_app` | `{appId}` | Subscribe to custom app data |
-| `subscribe_camera` | `{droneId}` | Subscribe to camera events |
-| `subscribe_logs` | `{droneId}` | Subscribe to FC log events |
-| `subscribe_stream` | `{droneId}` | Subscribe to log stream lines |
-
-### Client → Hub (Commands)
+### Browser → Hub (subscriptions)
 
 | Event | Payload | Purpose |
 |---|---|---|
-| `camera_command` | `{droneId, command, params}` | Send gimbal/camera command |
-| `log_stream_request` | `{droneId, service, lines}` | Request journald log stream |
+| `subscribe` / `unsubscribe` | `droneId` | A drone's telemetry and point-cloud room |
+| `subscribe_camera` / `unsubscribe_camera` | `droneId` | Camera status and command responses |
+| `subscribe_logs` / `unsubscribe_logs` | `droneId` | FC log and firmware progress, diagnostics, log stream |
+| `subscribe_app` / `unsubscribe_app` | `appId` | A custom app's data |
+| `subscribe_stream` / `unsubscribe_stream` | stream id | A data stream (stream-subscription apps) |
+| `subscribe_capabilities`, `subscribe_control` (+ `unsubscribe_*`) | `droneId` | Capability manifest and control-lease updates |
+
+### Browser → Hub (commands)
+
+| Event | Payload | Purpose |
+|---|---|---|
+| `camera_command` | `{droneId, command: {type, ...}}` | Gimbal and camera command (§10.2) |
+| `log_stream_request` | `{droneId, service, ...}` | Start/stop remote `journalctl` streaming |
 
 ### Companion → Hub
 
 | Event | Payload | Purpose |
 |---|---|---|
-| `register_companion` | `{droneId, apiKey, companionId}` | Register companion connection |
-| `camera_status` | `{droneId, ...status}` | Report camera status |
-| `camera_response` | `{droneId, ...response}` | Respond to camera command |
-| `log_stream_line` | `{droneId, service, line}` | Stream journald log line |
+| `register_companion` | `{droneId, type}` | Register a companion service |
+| `camera_response` | `{droneId, success, action, ...}` | Result of a camera command |
+| `log_stream_line` | `{droneId, service, line}` | A journald line |
 
-### Hub → Client (Broadcasts)
+### Hub → Browser
 
 | Event | Data | Purpose |
 |---|---|---|
-| `pointcloud_update` | Point cloud frame | New LiDAR scan available |
-| `telemetry_update` | Telemetry snapshot | New telemetry data |
-| `app_data` | Parsed payload | Custom app data update |
-| `camera_status` | Camera state | Camera status change |
-| `camera_stream` | Stream info | Stream registered/unregistered |
-| `fc_log_progress` | Progress object | FC log download/upload progress |
-| `firmware_progress` | Progress object | Firmware flash progress |
-| `diagnostics` | System stats + fcWebserver | Diagnostics report (includes FC web server health) |
-| `log_stream` | Log line | Journald log stream line |
+| `telemetry`, `telemetry_update` | Telemetry snapshot | New telemetry |
+| `pointcloud`, `pointcloud_update` | Scan | New LiDAR scan |
+| `camera_status`, `camera_response`, `camera_stream` | Camera state, command result, stream URL | Camera updates |
+| `app_data` | Parsed payload | Custom-app data |
+| `fc_log_progress`, `firmware_progress` | Progress | Log transfer and firmware flash progress |
+| `diagnostics` | System stats + `fcWebserver` | Companion health (every 10 s) |
+| `log_stream` | Lines | Buffered journald lines |
+| `capabilities`, `control_status` | Manifest, lease holder | Pull-mode drone capabilities and control |
 
 ---
 
 ## 7. Play-by-Play: Setting Up a New Drone
 
-This section walks through the complete setup sequence from bare hardware to a fully connected drone streaming data to Hub.
+From bare hardware to a drone streaming to the Hub.
 
-### Step 1: Generate API Key
+### Step 1: Run the Hub
 
-Open Quiver Hub → Drone Configuration → select or create a drone → API Keys section → click "Generate Key". Copy the key — it is shown only once.
+On the operator laptop, install a [release](https://github.com/Pan-Robotics/Arrow-Quiver-Hub/releases) or run from source (`pnpm install && pnpm dev`), then open `http://localhost:3000`. Put the laptop and the drone's Pi on the same tailnet (§3).
 
-### Step 2: Configure the .env File
+### Step 2: Register the drone and generate an API key
 
-On the Raspberry Pi, create `$HOME/quiver/forwarder.env`:
+Hub → **Drone Configuration** → add the drone (e.g. `quiver_001`) → **API Keys** → **Generate Key**.
 
-```
-QUIVER_HUB_URL=https://your-quiver-hub.com
-QUIVER_DRONE_ID=quiver_001
-QUIVER_API_KEY=<paste-key-here>
-FC_WEBSERVER_URL=http://192.168.144.51:8080
-FC_LOG_STORE_DIR=/var/lib/quiver/fc_logs
-```
+### Step 3: Install the companion suite (one command)
 
-The Drone Configuration page in Hub has a ".env File" card that generates this file with all endpoints pre-filled. Copy it directly.
-
-### Step 3: Install Companion Services
-
-Run the install scripts in order. Each prompts for Hub URL, drone ID, and API key, then creates the systemd service.
+In **Drone Configuration → Install on the companion computer**, enter the Hub's address as the Pi reaches it (its tailnet IP, or drone-subnet address on the bench; not `localhost`). Then run the generated command on the Pi:
 
 ```bash
-cd $HOME/quiver/companion_scripts
-chmod +x install_*.sh
-
-./install_hub_client.sh          # Job polling
-./install_telemetry_forwarder.sh # Telemetry streaming
-./install_logs_ota.sh            # FC logs + OTA + diagnostics
-./install_camera_services.sh     # Camera stream + SIYI controller
+curl -fsSL http://<hub-address>:3000/companion/install.sh | sudo bash -s -- \
+    --hub-url http://<hub-address>:3000 --drone-id quiver_001 --api-key-prompt \
+    --services hub,router,telemetry,logs-ota,mission,camera \
+    --set FC_CONNECTION=tcp
 ```
 
-### Step 4: Verify Connectivity
+The installer:
+- downloads the suite from the Hub and checks every file against a SHA-256 manifest
+- checks the API key with the Hub before installing anything
+- creates or keeps `~/quiver/.env`
+- never changes network interfaces or Tailscale
+- registers pull mode with the Hub by itself
+
+Re-run the same command at any time to update. Useful additions:
+
+| Option | Use |
+|---|---|
+| `--set STREAM_TYPE=main` | Camera firmware that only serves `main.264` (some A8 mini units return 404 for `sub.264`) |
+| `--set FC_BATTERY_ID=1` | Show the second battery monitor (e.g. a DroneCAN smart battery on `BATT2`) |
+| `--disable-uavcan` | Companion without a CAN bus |
+| `--dry-run` | Verify the download and print the plan only |
+
+### Step 4: Prepare the flight controller
+
+Apply the FC settings in §8: MAVLink 2 on `NET_P1`, the web server script, `AUTO_OPTIONS`, and the mount. Use `fc_tool.py` from the Pi (§4.8), or ArduPilot Mission Planner.
+
+### Step 5: Verify on the Pi
 
 ```bash
-# Check all services are running
-sudo systemctl status quiver-hub-client telemetry-forwarder logs-ota camera-stream siyi-camera
+# Services
+systemctl status quiver-hub-client mavlink-router telemetry-forwarder logs-ota hublink mission-planner \
+                 go2rtc siyi-camera camera-stream
+bash ~/quiver/diagnose_companion.sh
 
-# Test Hub connectivity
-curl -X POST https://your-hub.com/api/rest/test-connection \
-  -H "x-api-key: <your-key>" \
-  -H "Content-Type: application/json" \
-  -d '{"droneId":"quiver_001"}'
+# Hub reachable, key accepted (keys go in the JSON body)
+curl -s http://<hub-address>:3000/api/rest/health
+curl -s -X POST http://<hub-address>:3000/api/rest/test-connection \
+     -H "Content-Type: application/json" -d '{"api_key":"<key>","drone_id":"quiver_001"}'
 
-# Test FC web server (from Pi)
-curl -I http://192.168.144.51:8080/
+# FC web server (GET; the Lua server does not answer HEAD)
+curl -s http://192.168.144.51:8080/ | head
 
-# Check CAN bus
-sudo ip link set can0 up type can bitrate 1000000
-candump can0  # should show DroneCAN traffic
+# The FC's own pre-arm verdict, and the router's link state
+python3 ~/quiver/fc_tool.py prearm
+journalctl -u mavlink-router -n 3 --no-pager      # STATUS line: FC=up, clients, systems
+
+# CAN traffic (Python; no can-utils needed)
+ip -s link show can0
 ```
 
-### Step 5: Verify in Hub UI
+### Step 6: Verify in the Hub UI
 
-Open Quiver Hub in a browser. You should see:
-
-1. **Telemetry App** — Attitude indicator, position, GPS, battery updating in real-time
-2. **RPLidar App** — Point cloud rendering (if LiDAR connected)
-3. **Camera App** — Live WebRTC stream (if camera configured)
-4. **Logs & OTA App** — FC web server health indicator (green dot), discovered FC logs after first scan
-5. **Drone Configuration** — "Connected" badge, test connection success
-
-### Step 6: Dispatch a Job (Optional)
-
-From Drone Configuration → Job History → create a job:
-
-- **Scan FC Logs:** Triggers the companion to discover all FC log files and report them to Hub
-- **Download FC Log:** Downloads a specific log from FC → uploads to Hub S3 → available for browser download
-- **Flash Firmware:** Serves firmware via HTTP for FC pull (Approach C), verifies via `AUTOPILOT_VERSION` git hash comparison
-- **Deliver File:** Downloads a file from Hub S3 to a target path on the Pi
+1. **Flight Telemetry:** attitude, position, GPS and battery updating live.
+2. **Camera Feed:** live WebRTC video; the gimbal responds and holds the commanded angle.
+3. **Logs & OTA:** "FC Web Server Reachable"; FC logs listed after a scan; diagnostics gauges.
+4. **Mission Planner:** the drone selectable; a test plan uploads and the status shows *uploaded / in sync*.
+5. **Drone Configuration:** data plane *pull*, control lease available, connection test passing.
 
 ---
 
-## 8. FC Web Server Setup (ArduPilot)
+## 8. Flight Controller Setup (ArduPilot)
 
-The flight controller runs several Lua scripting applets that provide HTTP access to the SD card, accept file uploads, and enable OTA firmware pulling. These are the primary access paths for log sync and firmware flash; MAVFTP is the fallback for log operations only.
-
-### Enable on the Flight Controller
-
-Set these parameters via Mission Planner or MAVProxy:
+### Parameters
 
 | Parameter | Value | Purpose |
 |---|---|---|
-| `SCR_ENABLE` | 1 | Enable Lua scripting engine |
-| `SCR_VM_I_COUNT` | 200000 | VM instruction count (recommended) |
-| `SCR_HEAP_SIZE` | 200000 | Heap size in bytes (recommended) |
-| `WEB_ENABLE` | 1 | Enable the web server |
-| `WEB_BIND_PORT` | 8080 | HTTP listen port |
-| `NET_ENABLE` | 1 | Enable networking stack (`params-ethernet.param`) |
+| `NET_ENABLE` | 1 | Networking stack (`params-ethernet.param`) |
 | `NET_P1_TYPE` | 4 | TCP server on network port 1. Set it and reboot before `NET_P1_PORT` and `NET_P1_PROTOCOL` appear |
-| `NET_P1_PORT` | 5760 | MAVLink TCP port |
-| `NET_P1_PROTOCOL` | 1 | MAVLink on network port 1 |
-| `FWPULL_ENABLE` | 1 | Enable firmware pull from companion (required for OTA flash) |
+| `NET_P1_PORT` | 5760 | MAVLink TCP port (two clients maximum) |
+| `NET_P1_PROTOCOL` | **2** | **MAVLink 2.** Required for fences, rally points, MAVLink FTP and the Remote ID BasicID. On MAVLink 1 the mission protocol cannot say which store an item belongs to, so fence and rally uploads are refused |
+| `SCR_ENABLE` | 1 | Lua scripting engine |
+| `SCR_HEAP_SIZE` | 200000+ | Lua heap |
+| `SCR_VM_I_COUNT` | 200000 (recommended) | Per-run instruction budget. The current web server streams directory listings and runs within the 10000 default, but other scripts may need more |
+| `WEB_ENABLE` / `WEB_BIND_PORT` | 1 / 8080 | Created by the web server script on first run |
+| `AUTO_OPTIONS` | includes **2** | Allow a Hub-started mission to take off in AUTO from the ground; start within `DISARM_DELAY` seconds of arming |
+| `MNT1_TYPE` | 8 (SIYI) | When the FC drives the gimbal over serial (`SERIALn_PROTOCOL=8`); the companion then points it through the mount manager (`GIMBAL_CONTROL=fc`) |
+| `FENCE_ENABLE` / `FENCE_ACTION` | per operation | Uploaded fences are enforced only when the fence is enabled |
 
-The flight controller has no IP address parameters of its own. It reaches Ethernet over PPP (SERIAL2) through the CubeNode ETH adapter and is assigned the CubeNode's address plus one, with the CubeNode as its gateway. The address parameters below live on the CubeNode and are set through Mission Planner's DroneCAN parameter screen (Setup → Optional Hardware → DroneCAN/UAVCAN → MAVLinkCAN1 → the CubeNode node → Menu → Parameters):
+The flight controller has no IP address parameters of its own. It reaches Ethernet over PPP (`SERIAL2`) through the CubeNode ETH adapter, takes the CubeNode's address plus one, and uses the CubeNode as its gateway. The address parameters below live on the CubeNode. Set them through ArduPilot Mission Planner's DroneCAN parameter screen: Setup → Optional Hardware → DroneCAN/UAVCAN → MAVLinkCAN1 → the CubeNode node → Menu → Parameters.
 
 | CubeNode ETH parameter | Value | Purpose |
 |---|---|---|
@@ -357,30 +417,29 @@ The flight controller has no IP address parameters of its own. It reaches Ethern
 
 After writing, read the parameters back (the DroneCAN grid does not always commit on the first attempt) and power cycle the whole aircraft. An FC reboot alone keeps the old address, because the CubeNode holds its running IP until it loses power. Full procedure: Initial Configuration Guide §4.4.
 
-### Lua Scripts on the FC SD Card
-
-Copy these applets to `APM/scripts/` on the FC SD card:
+### Lua Scripts on the FC SD Card (`APM/scripts/`)
 
 | Script | Purpose |
 |---|---|
-| `net_webserver.lua` | Serves the SD card over HTTP on port 8080 (directory listings, file downloads). Primary log access path. |
-| `net_webserver_put.lua` | Extends the web server with HTTP PUT support for file uploads to the SD card. Includes 30-second stall timeout and partial file cleanup. |
-| `firmware_puller.lua` | Polls the companion's HTTP server at `http://192.168.144.49:8080/firmware.abin` when `FWPULL_ENABLE=1`. Downloads firmware to SD card as `ardupilot.abin`, triggering ArduPilot's built-in flash-on-boot mechanism. Includes 30-second stall timeout. |
+| `net_webserver_put.lua` | **The** FC web server: serves the SD card over HTTP on port 8080 (directory listings, file downloads) and accepts HTTP PUT to `/APM/`. It replaces the stock `net_webserver.lua`; remove or rename that if present. Large folders such as `APM/LOGS` are listed a few rows per update so the script never exceeds its instruction budget |
+| `firmware_puller.lua` | OTA firmware pull from the companion (port 8070). **Safety-gated, see §10.4. Do not install on an aircraft until the flow passes a bench test** |
 
-Reboot the FC after copying scripts. Verify from the Pi:
+Install from the Pi, with no SD-card removal needed:
 
 ```bash
-curl http://192.168.144.51:8080/
-# Should return HTML directory listing
+cd ~/quiver && python3 fc_tool.py upload-script net_webserver_put.lua
+curl -s http://192.168.144.51:8080/APM/LOGS/ | head     # HTML listing of the logs
 ```
 
-The companion's `FCLogSyncer` automatically uses the `net_webserver.lua` endpoint for background log sync and on-demand downloads. The `firmware_puller.lua` script is used by the OTA flash flow (Approach C) to pull firmware from the companion's temporary HTTP server.
+### Remote ID
+
+With Remote ID enforced (`DID_ENABLE=1`, `DID_OPTIONS` bit 0), arming needs a GCS to supply the **operator location** and the **BasicID** (UA type and serial number). QGroundControl on the SIYI MK32 does this when its Remote ID settings are filled in. `fc_tool.py basic-id <ua_type> <id_type> <id>` sends the BasicID from the Pi for bench work; the FC forgets it on reboot.
 
 ---
 
 ## 9. Building a Custom Payload App
 
-The App Builder lets you create custom data pipeline apps that receive sensor data, parse it, and display it in real-time widgets. There are three data source modes, each covered step-by-step below.
+The App Builder lets you create custom data-pipeline apps that receive sensor data, parse it, and display it in live widgets, without changing the Hub's code. There are three data source modes.
 
 ### 9.1 Concepts
 
@@ -388,25 +447,25 @@ Every custom app has three layers:
 
 | Layer | What It Does |
 |---|---|
-| **Data Source** | How data enters the app — REST endpoint, stream subscription, or passthrough |
-| **Parser** | Python script that transforms raw JSON into typed display fields (SCHEMA dict) |
-| **UI** | Grid of widgets (gauges, charts, LEDs, text, canvas) bound to SCHEMA fields |
+| **Data Source** | How data enters the app: REST endpoint, stream subscription, or passthrough |
+| **Parser** | Python script that transforms raw JSON into typed display fields (`SCHEMA` dict) |
+| **UI** | Grid of widgets (gauges, charts, LEDs, text, map, video, canvas) bound to `SCHEMA` fields |
 
-The App Builder walks you through all three. The result is a published app that appears in the App Store for any user to install and see in their sidebar.
+The App Builder walks you through all three. The result is a published app that appears in the App Store and can be installed into the sidebar.
 
 ---
 
 ### 9.2 Mode A: Custom Endpoint (External Sensor → REST → Parser → UI)
 
-Use this when you have a sensor on the companion computer (or any external device) that will POST JSON to the Hub.
+Use this when a sensor on the companion computer (or any external device) will POST JSON to the Hub.
 
-**Step 1 — Open the App Builder.** In the Hub sidebar, click the "+" button at the bottom → App Store → "Start Building" button.
+**Step 1 — Open the App Builder.** Sidebar "+" → App Store → **Start Building**.
 
-**Step 2 — Enter app info.** Fill in the app name (e.g., "Weather Station") and a short description. These appear in the App Store listing.
+**Step 2 — Enter app info.** Name (e.g. "Weather Station") and a short description, shown in the App Store.
 
-**Step 3 — Select "Custom Endpoint" as the data source.** This is the default. It creates a dedicated REST endpoint at `/api/rest/payload/{appId}/ingest` that accepts JSON POST requests.
+**Step 3 — Select "Custom Endpoint"** (`custom_endpoint`, the default). The app gets its own endpoint, `POST /api/rest/payload/{appId}/ingest`.
 
-**Step 4 — Write or upload a parser.** The parser is a Python script with two required elements:
+**Step 4 — Write or upload a parser.** A Python script with two required elements:
 
 ```python
 def parse_payload(raw_data: dict) -> dict:
@@ -422,100 +481,98 @@ SCHEMA = {
 }
 ```
 
-The `SCHEMA` dict defines every field the UI Builder can bind to. Supported types: `"number"`, `"string"`, `"boolean"`. You can either type the code in the editor or click the upload button to load a `.py` file from disk.
+`SCHEMA` defines every field the UI Builder can bind to. Supported types are `"number"`, `"string"` and `"boolean"`. Type the code in the editor, or upload a `.py` file. Parsers run in an isolated Python subprocess on the Hub machine, which needs Python 3 installed (`QUIVER_PYTHON` selects a specific interpreter).
 
-**Step 5 — Test the parser.** Paste sample JSON into the "Test Data" box (matching what your sensor will actually send) and click "Run Test". The output panel shows the parsed result and execution time. Fix any errors before proceeding.
+**Step 5 — Test the parser.** Paste sample JSON (matching what your sensor will send) into "Test Data" and click "Run Test". The output panel shows the parsed result and execution time.
 
-**Step 6 — Continue to UI Builder.** Click "Continue to UI Builder". The system extracts the SCHEMA from your parser and opens the drag-and-drop UI Builder.
+**Step 6 — Continue to UI Builder.** The `SCHEMA` is extracted from your parser, and the drag-and-drop UI Builder opens.
 
-**Step 7 — Design the UI.** The UI Builder has:
+**Step 7 — Design the UI.**
 
 | Element | How to Use |
 |---|---|
-| Widget palette (left) | Click a widget type to add it: Text, Gauge, Line Chart, Bar Chart, LED, Canvas, Connection Status |
-| Grid canvas (center) | Widgets appear in a grid. Set row, column, row span, and column span for each |
-| Property editor (right) | Select a widget to configure: title, data binding (pick a SCHEMA field), colors, min/max, units |
-| Layout columns | Adjust the grid column count (default 3) |
-| Preview mode | Toggle to see how the app will look with live data |
-
-Bind each widget to a SCHEMA field using the "Data Field" dropdown. For example, bind a Gauge widget to `temperature` and set min=-50, max=60.
+| Widget palette (left) | Click a widget type to add it |
+| Grid canvas (center) | Set row, column, row span and column span for each widget |
+| Property editor (right) | Title, data binding (a `SCHEMA` field), colors, min/max, units |
+| Layout columns | Grid column count (default 3) |
+| Preview mode | See the app with live data |
 
 #### Widget Reference
 
 | Widget | Type Key | Data Type | Configurable Properties | Best For |
 |---|---|---|---|---|
-| **Text Display** | `text` | number, string | `label`, `fontSize`, `showUnit`, `decimalPlaces` | Single values, labels, formatted numbers |
-| **Gauge** | `gauge` | number | `label`, `min`, `max`, `showValue` | Bounded numeric values (temperature, pressure, battery) |
-| **Line Chart** | `line-chart` | number | `title`, `maxDataPoints`, `lineColor` | Time-series trends (sensor readings over time) |
-| **Bar Chart** | `bar-chart` | number | `title`, `orientation`, `barColor` | Comparing discrete values side by side |
-| **LED Indicator** | `led` | boolean | `label`, `onColor`, `offColor`, `size` | Binary status (armed/disarmed, connected/disconnected) |
-| **Map** | `map` | number (lat/lon pair) | `zoom`, `markerColor` | Geographic position display |
-| **Video** | `video` | string (URL) | `autoplay`, `controls` | Live camera feeds or recorded video |
+| **Text Display** | `text` | number, string | `label`, `fontSize`, `showUnit`, `decimalPlaces` | Single values, labels |
+| **Gauge** | `gauge` | number | `label`, `min`, `max`, `showValue` | Bounded values (temperature, pressure, battery) |
+| **Line Chart** | `line-chart` | number | `title`, `maxDataPoints`, `lineColor` | Time-series trends |
+| **Bar Chart** | `bar-chart` | number | `title`, `orientation`, `barColor` | Comparing discrete values |
+| **LED Indicator** | `led` | boolean | `label`, `onColor`, `offColor`, `size` | Binary status |
+| **Map** | `map` | number (lat/lon pair) | `zoom`, `markerColor` | Geographic position |
+| **Video** | `video` | string (URL) | `autoplay`, `controls` | Live or recorded video |
 | **Canvas** | `canvas` | any | `backgroundColor`, `renderMode` | Custom visualizations (point clouds, diagrams) |
-| **Connection Status** | `connection_status` | — (auto) | — | Data flow indicator (green when data arriving) |
+| **Connection Status** | `connection_status` | (automatic) | none | Data-flow indicator |
 
-Every widget except Connection Status requires a data binding to a SCHEMA field. Map widgets need two bindings (latitude and longitude fields). Video widgets bind to a field that contains a stream URL.
+Every widget except Connection Status binds to a `SCHEMA` field. Map widgets need two bindings (latitude and longitude), and Video widgets bind to a field holding a stream URL.
 
-**Step 8 — Save and publish.** Click "Save App". The app is saved to the database with status `published`. It now appears in the App Store under "Custom Apps".
+**Step 8 — Save and publish.** Click "Save App". The app is saved with versioning and appears in the App Store under Custom Apps.
 
-**Step 9 — Install the app.** Go to App Store → find your app → click "Install". The app icon appears in your sidebar.
+**Step 9 — Install the app.** App Store → your app → **Install**. Its icon appears in the sidebar.
 
-**Step 10 — Send data from the companion.** On the Raspberry Pi, create a forwarder script:
+**Step 10 — Send data from the companion.** A relay script on the Pi:
 
 ```python
-import requests, time, os
+import os, time, requests
 
-url = os.environ["QUIVER_HUB_URL"] + "/api/rest/payload/YOUR_APP_ID/ingest"
-headers = {"x-api-key": os.environ["QUIVER_API_KEY"], "Content-Type": "application/json"}
+HUB = os.environ["HUB_URL"]          # e.g. http://100.x.y.z:3000 (the Hub's tailnet address)
+url = f"{HUB}/api/rest/payload/YOUR_APP_ID/ingest"
 
 while True:
-    data = read_sensor()  # your sensor reading function
-    requests.post(url, json={"temp_raw": data["temp"], "hum_raw": data["hum"]}, headers=headers)
+    data = read_sensor()             # your sensor reading function
+    requests.post(url, json={"temp_raw": data["temp"], "hum_raw": data["hum"]}, timeout=5)
     time.sleep(1)
 ```
 
-The `appId` is visible in the App Store card or in the browser URL when viewing the app. The Hub executes your parser on each POST, stores the result, and broadcasts it via WebSocket to all connected clients viewing the app.
+The `appId` is shown on the App Store card. The ingest endpoint takes the JSON body as is, with no API key. On each POST, the Hub runs your parser, stores the result and broadcasts it (`app_data`) to everyone viewing the app. Run relay scripts as systemd units so they restart with the rest of the suite, and read `HUB_URL` from `~/quiver/.env`.
 
-**Step 11 — Verify.** Open the app in the Hub sidebar. Widgets should update in real-time as the companion sends data. The connection status indicator shows green when data is flowing.
+**Step 11 — Verify.** Open the app in the sidebar. The widgets update live, and Connection Status shows green while data is flowing.
 
 ---
 
 ### 9.3 Mode B: Stream Subscription (Mix Existing Pipeline Data → UI)
 
-Use this when you want to combine data from existing pipelines (telemetry, LiDAR, camera, other custom apps) into a single dashboard — no companion-side code needed.
+Combine data from existing pipelines (telemetry, LiDAR, camera, other custom apps) into one dashboard, with no companion-side code.
 
-**Step 1 — Open App Builder** (same as Mode A, Steps 1–2).
+**Step 1 — Open the App Builder** (as in Mode A, Steps 1–2).
 
-**Step 2 — Select "Subscribe to Streams" as the data source.**
+**Step 2 — Select "Subscribe to Streams"** (`stream_subscription`).
 
-**Step 3 — Pick streams and fields.** The stream picker shows all available data sources:
+**Step 3 — Pick streams and fields.**
 
 | Stream | Event | Example Fields |
 |---|---|---|
-| Telemetry | `telemetry_update` | `attitude.roll`, `attitude.pitch`, `position.lat`, `battery.voltage` |
+| Telemetry | `telemetry_update` | `attitude.roll_deg`, `attitude.pitch_deg`, `position.latitude_deg`, `gps.num_satellites`, `battery_fc.remaining_percent` |
 | Point Cloud | `pointcloud_update` | `points`, `scan_count`, `point_count` |
-| Camera | `camera_status` | `recording`, `connected`, `resolution` |
+| Camera | `camera_status` | `recording`, `connected` |
 | Custom Apps | `app_data` | Fields from other custom apps |
 
-Check the streams you want, then expand each to select individual fields. Fields from different streams are merged into a single flat data object. If field names collide, the system auto-prefixes with the stream name, or you can set custom aliases.
+Fields from different streams are merged into one flat object. Colliding names are prefixed with the stream name automatically, or you can set aliases.
 
-**Step 4 — Continue to UI Builder.** The SCHEMA is auto-generated from your selected fields. Click "Continue to UI Builder".
+**Step 4 — Continue to UI Builder.** The `SCHEMA` is generated from the selected fields.
 
-**Step 5 — Design and save** (same as Mode A, Steps 7–9).
+**Step 5 — Design and save** (as in Mode A, Steps 7–9).
 
-**Step 6 — Verify.** The app automatically subscribes to the selected WebSocket events. No companion-side forwarder is needed — data flows from the existing pipelines through the Hub's WebSocket rooms directly to your app's widgets.
+**Step 6 — Verify.** The app subscribes to the selected events itself, so data flows from the existing pipelines to your widgets with no forwarder needed.
 
 ---
 
 ### 9.4 Mode C: Passthrough (Raw JSON → UI, No Parser)
 
-Use this for quick prototyping when your sensor already outputs clean JSON matching the display format.
+For quick prototypes where the sensor already sends clean JSON.
 
-**Step 1 — Open App Builder** (same as Mode A, Steps 1–2).
+**Step 1 — Open the App Builder** (as in Mode A, Steps 1–2).
 
-**Step 2 — Select "Passthrough" as the data source.**
+**Step 2 — Select "Passthrough"** (`passthrough`).
 
-**Step 3 — Define the SCHEMA only.** In the code editor, write just the SCHEMA dict (no `parse_payload` function needed):
+**Step 3 — Define the `SCHEMA` only** (no `parse_payload` needed):
 
 ```python
 SCHEMA = {
@@ -525,15 +582,15 @@ SCHEMA = {
 }
 ```
 
-**Step 4 — Continue to UI Builder, design, save, install** (same as Mode A, Steps 6–9).
+**Step 4 — Continue to the UI Builder, then design, save and install** (as in Mode A, Steps 6–9).
 
-**Step 5 — Send data.** POST raw JSON to `/api/rest/payload/{appId}/ingest`. The Hub skips the parser and passes the JSON directly to storage and WebSocket broadcast. Your JSON keys must match the SCHEMA field names exactly.
+**Step 5 — Send data.** POST raw JSON to `/api/rest/payload/{appId}/ingest`. The Hub skips the parser and stores and broadcasts the JSON as is, so its keys must match the `SCHEMA` field names exactly.
 
 ---
 
 ### 9.5 Editing an Existing App
 
-Go to the App Management page (App Store → "Manage Apps" button). Click the edit icon on any app to re-open the App Builder in edit mode. Changes are versioned — each save increments the version number. Installed users see the update immediately.
+App Store → **Manage Apps** → the edit icon re-opens the App Builder in edit mode. Each save creates a new version, and App Management shows the history with rollback. Installed apps pick up the change immediately.
 
 ---
 
@@ -541,13 +598,13 @@ Go to the App Management page (App Store → "Manage Apps" button). Click the ed
 
 ```
 Mode A (Custom Endpoint):
-  Sensor → companion script → POST /payload/{appId}/ingest → parser executes → store + broadcast → UI widgets
+  Sensor → relay script → POST /payload/{appId}/ingest → parser → store + broadcast → UI widgets
 
 Mode B (Stream Subscription):
-  Existing pipeline → WebSocket event → Hub routes to app room → UI widgets (no REST, no parser)
+  Existing pipeline → Socket.IO event → app room → UI widgets (no REST, no parser)
 
 Mode C (Passthrough):
-  Sensor → companion script → POST /payload/{appId}/ingest → skip parser → store + broadcast → UI widgets
+  Sensor → relay script → POST /payload/{appId}/ingest → (no parser) → store + broadcast → UI widgets
 ```
 
 ---
@@ -556,202 +613,163 @@ Mode C (Passthrough):
 
 ### 10.1 Adding a Custom Job Type
 
-Custom jobs let you trigger arbitrary tasks on the companion computer from the Hub UI. The job lifecycle is: **create → poll → acknowledge → execute → complete/fail**.
+Custom jobs trigger tasks on the companion from the Hub: **create → poll → claim → execute → complete**.
 
-**Step 1 — Define the handler.** In `raspberry_pi_client.py`, add a method to the `QuiverHubClient` class:
+**Step 1 — Add a handler** to `QuiverHubClient` in `raspberry_pi_client.py`:
 
-```pseudo
+```python
 def handle_my_custom_job(self, job):
-    payload = job['payload']        # JSON payload from Hub
-    # ... execute your task ...
-    return (True, None)             # success
-    # or: return (False, "error")   # failure
+    payload = job["payload"]          # JSON payload from the Hub
+    # ... do the work ...
+    return True, None                 # success
+    # or: return False, "what went wrong"
 ```
 
-**Step 2 — Register the job type in `process_job()`.** Add an `elif` branch:
+**Step 2 — Register the type.** Add it to `HUB_CLIENT_JOB_TYPES` (the client leaves every other type for the service that owns it) and dispatch it in `process_job()`:
 
-```pseudo
-def process_job(self, job):
-    if job['type'] == 'my_custom_job':
-        return self.handle_my_custom_job(job)
-    return super().process_job(job)
+```python
+HUB_CLIENT_JOB_TYPES = ("upload_file", "update_config", "my_custom_job")
+
+# in process_job():
+elif job_type == "my_custom_job":
+    success, error_message = self.handle_my_custom_job(job)
 ```
 
-**Step 3 — Restart the companion service** so it picks up the new handler:
+For a new standalone service, poll `droneJobs.getPendingJobs` yourself and claim only your own types, as `logs-ota` and `mission-planner` do.
+
+**Step 3 — Restart the service:** `sudo systemctl restart quiver-hub-client`.
+
+**Step 4 — Queue the job.** The Hub UI has no generic "new job" form. Queue it through the tRPC API from the operator machine:
 
 ```bash
-sudo systemctl restart quiver-hub-client
+curl -s -X POST http://localhost:3000/api/trpc/droneJobs.createJob \
+     -H "Content-Type: application/json" \
+     -d '{"json":{"droneId":"quiver_001","type":"my_custom_job","payload":{"param1":"value1","param2":42}}}'
 ```
 
-**Step 4 — Create the job from Hub UI.** Open Drone Configuration → select the target drone → scroll to Job History → click "New Job". Fill in:
+**Step 5 — Watch the lifecycle.** The job shows in **Drone Configuration → Job History**:
+1. **Claim:** `in_progress`, with `lockedBy` set to the companion ID.
+2. **Execute:** your handler runs.
+3. **Complete:** `completed`, or `failed` with your error message.
 
-| Field | Value |
-|---|---|
-| Type | `my_custom_job` |
-| Payload | `{"param1": "value1", "param2": 42}` (any valid JSON) |
+Jobs queued this way have no expiry. Flight commands (arm and start) carry a short expiry so they can never run late.
 
-Click "Create". The job enters `pending` status.
+**Step 6 — Check the Pi's log:** `sudo journalctl -u quiver-hub-client -f`.
 
-**Step 5 — Watch the lifecycle.** The companion polls every 5 seconds. When it picks up the job:
+**Built-in job types:**
 
-1. **Acknowledge** — status changes to `in_progress`, `lockedBy` set to this companion's ID (prevents double-execution)
-2. **Execute** — your `handle_my_custom_job()` runs
-3. **Complete** — if `(True, None)` returned, status → `completed`; if `(False, "error")`, status → `failed` with error message
-
-The Job History table in Hub updates in real-time via tRPC polling. Failed jobs can be retried (up to `maxRetries`).
-
-**Step 6 — Verify.** Check the job row in Hub shows `completed`. On the Pi, check logs:
-
-```bash
-sudo journalctl -u quiver-hub-client -f
-```
-
-**Built-in job types for reference:**
-
-| Job Type | Handler | Service | What It Does |
-|---|---|---|---|
-| `upload_file` | `handle_upload_file_job` | `raspberry_pi_client.py` | Download file from Hub S3 → save to target path on Pi |
-| `update_config` | `handle_update_config_job` | `raspberry_pi_client.py` | Write JSON config to a file on Pi |
-| `scan_fc_logs` | `handle_scan_fc_logs` | `logs_ota_service.py` | List cached FC logs from manifest → report to Hub |
-| `download_fc_log` | `handle_download_fc_log` | `logs_ota_service.py` | Serve cached log → upload to Hub S3 (multipart preferred) |
-| `flash_firmware` | `handle_flash_firmware` | `logs_ota_service.py` | Download firmware from S3 → serve via HTTP for FC pull (Approach C) → MAVLink reboot → verify via `AUTOPILOT_VERSION` |
+| Job Type | Service | What It Does |
+|---|---|---|
+| `upload_file` | `quiver-hub-client` | Hub file → approved data folder on the Pi (requires `ALLOW_REMOTE_FILE_WRITES`) |
+| `update_config` | `quiver-hub-client` | Write a JSON config under the config folder (requires `ALLOW_REMOTE_FILE_WRITES`) |
+| `scan_fc_logs` | `logs-ota` | Report the FC log list (from the 60 s background listing) |
+| `download_fc_log` | `logs-ota` | FC log → Hub storage (local cache → HTTP → MAVLink FTP; multipart upload) |
+| `flash_firmware` | `logs-ota` | Firmware flash (safety-gated, §10.4) |
+| `upload_mission` | `mission-planner` | Fence, rally, then mission; confirmed by read-back |
+| `arm_vehicle`, `start_mission` | `mission-planner` | Arm; AUTO only if armed with the expected plan. Expire after 15 s, never retried |
+| `pause_mission`, `rtl` | `mission-planner` | Hold / RTL; served before all other jobs |
 
 ---
 
-### 10.2 Camera Stream Setup
+### 10.2 Camera Stream and Gimbal
 
-This sets up live WebRTC video from the SIYI A8 Mini camera through the Hub.
-
-**Step 1 — Verify camera connectivity.** From the Pi:
+**Step 1 — Check the camera from the Pi.**
 
 ```bash
-curl -I rtsp://192.168.144.25:8554/sub.264
-# Or test with ffprobe:
-ffprobe rtsp://192.168.144.25:8554/sub.264
+ping -c 3 192.168.144.25
+python3 - <<'EOF'
+import socket
+s = socket.create_connection(("192.168.144.25", 8554), timeout=4)
+s.sendall(b"DESCRIBE rtsp://192.168.144.25:8554/main.264 RTSP/1.0\r\nCSeq: 1\r\n\r\n")
+print(s.recv(300).decode(errors="replace").splitlines()[0])   # expect: RTSP/1.0 200 OK
+EOF
 ```
 
-**Step 2 — Install go2rtc.** The install script handles this:
+If the camera does not answer, check that the camera (or the SIYI air unit it hangs off) is powered and on the **same Ethernet segment** as the Pi (§3).
 
-```bash
-cd $HOME/quiver/companion_scripts
-./install_camera_services.sh
-```
+**Step 2 — Install the camera stack:** add `camera` to the installer's `--services` (§7). This installs a pinned go2rtc, the SIYI controller and stream registration.
 
-This installs go2rtc, sets up the Tailscale funnel, and creates the systemd service.
+**Step 3 — Choose the stream.**
 
-**Step 3 — Configure the stream.** The service auto-detects the camera and creates a go2rtc config pointing to the RTSP source. Two streams are available:
-
-| Stream | RTSP URL | Resolution |
+| Stream | RTSP URL | Notes |
 |---|---|---|
-| Main | `rtsp://192.168.144.25:8554/main.264` | 4K |
-| Sub | `rtsp://192.168.144.25:8554/sub.264` | 720p (recommended for low-latency) |
+| Main | `rtsp://192.168.144.25:8554/main.264` | Full resolution; always present |
+| Sub | `rtsp://192.168.144.25:8554/sub.264` | 720p; not served by every firmware (404 on some A8 mini units) |
 
-Select the stream with `--stream sub` or `--stream main` in the service CLI args.
+Set `STREAM_TYPE=main` or `sub`. `go2rtc` re-renders its config from `.env` on every restart.
 
-**Step 4 — Verify Tailscale funnel.** The service auto-detects the funnel URL and registers it with Hub:
+**Step 4 — Registration.** `camera-stream` registers the WebRTC URL with the Hub at the Pi's tailnet address (private). Check `curl -s http://127.0.0.1:1984/api/streams` on the Pi, and `journalctl -u camera-stream` for "Stream registered with Hub".
 
-```bash
-tailscale funnel status
-# Should show the go2rtc port being funneled
-```
+**Step 5 — Verify in the Hub.** In the Camera Feed app you should see live video with latency stats, the gimbal controls (D-pad, absolute angles, centre, nadir), zoom, photo, record and the connection indicator.
 
-**Step 5 — Verify in Hub.** Open the Camera Feed app in the sidebar. You should see:
+**Step 6 — Gimbal commands.** The browser emits `camera_command` with `{droneId, command}`:
 
-- Live WebRTC video stream with latency stats (RTT, jitter, bitrate, FPS)
-- Gimbal controls: pan/tilt joystick, zoom slider (1x–6x), photo capture, video record toggle
-- Connection quality indicator (green/yellow/red bars)
-
-**Step 6 — Gimbal control.** The SIYI camera controller bridges Hub Socket.IO commands to the gimbal via UDP SDK (`192.168.144.25:37260`). Supported commands:
-
-| Command | Socket.IO Event | Effect |
+| Command | `command` | Path |
 |---|---|---|
-| Pan/Tilt | `camera_command` → `{type: "rotate", yawSpeed, pitchSpeed}` | Move gimbal |
-| Center | `camera_command` → `{type: "center"}` | Return to forward position |
-| Nadir | `camera_command` → `{type: "nadir"}` | Point straight down |
-| Zoom | `camera_command` → `{type: "zoom", level}` | Set zoom 1x–6x |
-| Photo | `camera_command` → `{type: "photo"}` | Capture still image |
-| Record | `camera_command` → `{type: "recordToggle"}` | Start/stop video recording |
+| Rotate | `{type: "rotate", yawSpeed, pitchSpeed}` (−100..100; 0,0 stops) | FC mount manager (rate) |
+| Set angles | `{type: "setAngles", yaw, pitch}` (degrees) | FC mount manager (angle) |
+| Centre / Nadir | `{type: "center"}` / `{type: "nadir"}` | FC mount manager |
+| Zoom | `{type: "zoom", level}` | SIYI SDK |
+| Photo | `{type: "photo"}` | SIYI SDK |
+| Record | `{type: "recordToggle"}` | SIYI SDK |
+
+With `GIMBAL_CONTROL=fc`, a pointing command succeeds only when the FC accepts it, and the response carries `via: "flight_controller"`.
 
 ---
 
 ### 10.3 FC Log Download Workflow
 
-This walks through discovering, downloading, and saving FC logs to your local PC.
+**Step 1 — Open Logs & OTA** and select the drone.
 
-**Step 1 — Open the Logs & OTA app** in the Hub sidebar. Select the target drone from the dropdown.
+**Step 2 — Check the FC web server.** The FC Logs tab shows "FC Web Server Reachable" with its latency. If it reads unreachable, check that `net_webserver_put.lua` is installed and running (`fc_tool.py scripts`, `fc_tool.py prearm` for a `Lua:` error). Log downloads fall back to MAVLink FTP meanwhile.
 
-**Step 2 — Check FC Web Server health.** Look at the health indicator in the FC Logs tab header. A green dot with latency means the FC web server is reachable. Red means unreachable — check the FC is powered and `net_webserver.lua` is running (see Section 8).
+**Step 3 — Scan.** "Scan FC Logs" dispatches `scan_fc_logs`. The companion reports its latest listing, which refreshes every 60 s.
 
-**Step 3 — Scan for logs.** Click the "Scan FC Logs" button. This dispatches a `scan_fc_logs` job to the companion. The companion reads its local manifest (populated by `FCLogSyncer` background sync) and reports the log list to Hub. Logs appear in the table within seconds.
-
-**Step 4 — Download a log.** For each log in the table:
+**Step 4 — Download.**
 
 | Log Status | Action | What Happens |
 |---|---|---|
-| `discovered` | Click download icon | Dispatches `download_fc_log` job → companion serves cached file → uploads to Hub S3 → auto-triggers browser download when done |
-| `completed` | Click blue save icon | Immediately triggers browser download via proxy (`GET /api/rest/logs/fc-download/{logId}`) — no companion needed |
-| `failed` | Click retry icon | Re-dispatches the download job |
+| `discovered` | Download icon | `download_fc_log` → companion fetches it (HTTP, or MAVLink FTP) → uploads to the Hub → the browser download starts when ready |
+| `completed` | Save icon | Immediate browser download from the Hub (`GET /api/rest/logs/fc-download/{logId}`) |
+| `failed` | Retry icon | Re-dispatches the download |
 
-**Step 5 — Monitor progress.** During download, a progress bar shows the upload percentage. Toast notifications track the lifecycle: "Downloading from FC..." → "Uploading to Hub..." → "Ready for download".
-
-**Step 6 — Save to PC.** For completed logs, the blue save icon triggers a browser download via the server-side proxy. The proxy streams the file from S3 with `Content-Disposition: attachment; filename="00000042.BIN"`, so the browser opens a native Save dialog.
+**Step 5 — Analyze.** Send a completed log to **Flight Analytics** with one click.
 
 ---
 
-### 10.4 OTA Firmware Flash Workflow
+### 10.4 OTA Firmware Flash (Safety-Gated)
 
-This walks through uploading new firmware to the flight controller over the air. The flash uses **Approach C (FC HTTP Pull)** exclusively — the companion serves the firmware via a temporary HTTP server and the FC pulls it using `firmware_puller.lua`.
+> **Not yet cleared for aircraft use.** The FC-side firmware puller (`firmware_puller.lua`) ships with firmware promotion disabled (`RENAME_SUPPORTED=false`), because the ArduPilot Lua sandbox offers no atomic rename for staging the new firmware. Do not enable this flow on an aircraft until a staged-promotion implementation passes a non-operational bench test. See [OTA_Setup_Guide.md](https://github.com/Pan-Robotics/Arrow-Quiver-Hub/blob/main/companion_scripts/OTA_Setup_Guide.md) and [AUDITED_UPGRADE_NOTES.md](https://github.com/Pan-Robotics/Arrow-Quiver-Hub/blob/main/companion_scripts/AUDITED_UPGRADE_NOTES.md).
 
-**Prerequisites:** Ensure `firmware_puller.lua` is installed on the FC SD card at `APM/scripts/firmware_puller.lua` and the `FWPULL_ENABLE` parameter is set to `1`. Also ensure `aiohttp` is installed on the companion Pi (`pip install --break-system-packages aiohttp`).
-
-**Step 1 — Open the Logs & OTA app** → OTA Updates tab.
-
-**Step 2 — Upload firmware.** Click "Upload Firmware". Select an `.abin` file (ArduPilot binary). The file uploads to Hub S3 with a SHA-256 hash computed automatically for integrity verification.
-
-**Step 3 — Flash firmware.** Click "Flash" on the uploaded firmware entry. This dispatches a `flash_firmware` job to the companion.
-
-**Step 4 — Monitor the flash process.** The companion executes these stages:
+The intended flow (Approach C, FC HTTP pull), for bench development:
 
 | Stage | What Happens |
 |---|---|
-| **Step 1: Download** | Companion downloads `.abin` from Hub S3, verifies SHA-256 hash, extracts git hash from file header |
-| **Step 2: Cleanup** | HTTP check for existing `ardupilot*.abin` on FC (via `net_webserver.lua`) |
-| **Step 3: Serve** | Companion starts `aiohttp` server on port 8080, FC pulls firmware via `firmware_puller.lua` |
-| **Step 4: Reboot** | Companion sends MAVLink reboot command to FC |
-| **Step 5: Wait** | Poll FC web server for up to 120s until it comes back online |
-| **Step 6: Verify** | Reconnect MAVSDK, query `AUTOPILOT_VERSION`, compare git hash against `.abin` header |
+| Upload | Operator uploads an `.abin` in Logs & OTA → OTA Updates; the Hub stores it with its SHA-256 |
+| Flash | "Flash" dispatches `flash_firmware` to `logs-ota` |
+| Download | Companion downloads the `.abin`, verifies the SHA-256, reads the git hash from its header |
+| Serve | Companion serves it on its firmware HTTP server (`FIRMWARE_SERVER_PORT`, default 8070); `firmware_puller.lua` on the FC pulls it (`FWPULL_*` parameters point at the Pi) |
+| Reboot and verify | Companion reboots the FC, waits for its web server, then compares `AUTOPILOT_VERSION` with the `.abin` header |
 
-Progress is reported in real-time via `POST /api/rest/firmware/progress` and broadcast to the UI via the `firmware_progress` WebSocket event. The progress bar and stage label update live.
-
-**Step 5 — Verify.** After flash completes, the dashboard card displays the confirmed firmware version with a verification badge: green **ShieldCheck** if the git hash matches the `.abin` header, or amber **ShieldAlert** if there is a mismatch. For older flash records (before this feature), a "Version info not available" note is shown.
-
-**Managing stuck updates.** If a flash gets stuck (status shows `transferring`, `flashing`, or `verifying` indefinitely), use the red **Cancel** button on the card to remove it. The **Clear Failed & Stuck** button removes all failed and stuck records in bulk.
+Progress streams to the UI (`firmware_progress`). Stuck or failed records can be removed with **Cancel** or **Clear Failed & Stuck**.
 
 ---
 
 ### 10.5 Diagnostics & Remote Log Streaming
 
-This walks through monitoring companion health and streaming service logs remotely.
-
-**Step 1 — Open the Logs & OTA app** → Diagnostics tab.
-
-**Step 2 — View system health.** The diagnostics panel shows real-time metrics reported by the companion every 10 seconds:
+**Step 1 — Open Logs & OTA → Diagnostics.** The companion reports every 10 s:
 
 | Metric | Source |
 |---|---|
-| CPU usage (%) | `psutil.cpu_percent()` |
-| Memory usage (%) | `psutil.virtual_memory()` |
-| Disk usage (%) | `psutil.disk_usage('/')` |
+| CPU, memory, disk (%) | `psutil` |
 | CPU temperature (°C) | `/sys/class/thermal/thermal_zone0/temp` |
-| Network I/O (bytes sent/received) | `psutil.net_io_counters()` |
-| Service statuses | `systemctl is-active` for each Quiver service |
-| FC web server health | HTTP HEAD ping to `http://192.168.144.51:8080` (reachable/unreachable + latency) |
+| Network interfaces (IP, bytes) | `psutil` |
+| Service states | `systemctl is-active` for `telemetry-forwarder`, `logs-ota`, `quiver-hub-client`, `camera-stream`, `siyi-camera` |
+| FC web server health | HTTP GET `http://192.168.144.51:8080/` (reachable + latency) |
 
-**Step 3 — Stream service logs.** Switch to the Log Stream tab. Select a service from the dropdown (e.g., `logs-ota`, `telemetry-forwarder`, `camera-stream`). Click "Start Streaming".
+**Step 2 — Stream service logs.** In the log stream view, pick a service (Telemetry Forwarder, Logs & OTA, Camera Stream, SIYI Camera, Hub Client) and start streaming. The companion runs `journalctl -u <service> -f` and streams the lines to the Hub (`log_stream_line` → `log_stream`).
 
-The companion runs `journalctl -u <service> -f -n <lines>` and streams each line to Hub via Socket.IO (`log_stream_line` event). Lines appear in the terminal-style viewer in real-time with a green "Live" badge.
-
-**Step 4 — Filter and search.** Use the search box to filter log lines by keyword. Click "Clear" to reset the buffer. Click "Stop" to end the stream.
+The newer units (`mavlink-router`, `mission-planner`, `hublink`, `go2rtc`) are not yet in the diagnostics service grid or the stream selector. Check them on the Pi with `systemctl status` / `journalctl -u`, or with `diagnose_companion.sh`.
 
 ---
 
@@ -761,10 +779,32 @@ The REST API accepts standard HTTP from any client:
 
 | System | Integration Pattern |
 |---|---|
-| ROS/ROS2 | Subscribe to a topic, POST to `/api/rest/telemetry/ingest` or `/payload/{appId}/ingest` in the callback |
-| ArduPilot Lua | Use `net_webserver.lua` CGI handlers to push data to the companion, which forwards to Hub |
+| ROS/ROS2 | Subscribe to a topic; POST to `/api/rest/payload/{appId}/ingest` (or `/telemetry/ingest` in push mode) in the callback |
+| MAVLink tools on the Pi | Connect as another router client (`udpout://127.0.0.1:14550`) with a unique MAVLink system ID, instead of opening a second FC link |
+| ArduPilot Lua | Serve data from the FC web server; a companion relay forwards it to the Hub |
 | MQTT bridge | Subscribe to MQTT topics, forward to Hub REST endpoints |
 | Node-RED | HTTP request node → Hub REST endpoint |
+
+---
+
+### 10.7 Mission Planning and Flight Commands
+
+The Hub's **Mission Planner** app plans and flies ArduPilot missions through the `mission-planner` service.
+
+**Plan.** Click on the map to add waypoints (waypoint, spline, loiter, land). Set the altitude reference, hold time and per-leg speed. Add survey, perimeter, orbit or spiral patterns, fences (inclusion/exclusion polygons and circles) and rally points. Takeoff and RTL are added automatically. Pre-upload checks flag limits, crossed fence edges, waypoints outside the fences, and points unreachable after a land. Plans import and export as QGroundControl `.plan` and ArduPilot `.waypoints`.
+
+**Fly.** The commands run in order: Upload → Arm → Start, with Pause and RTL available at any time. The status changes only when the drone confirms each step.
+
+| Rule | Why |
+|---|---|
+| Arm is refused before the current plan is uploaded | The FC must hold the plan on screen |
+| Start is refused unless the vehicle is armed and the FC's mission equals the plan | No surprise missions; a disarmed vehicle is never left in AUTO |
+| Arm and Start expire after 15 s and are never retried | A command that sat in a queue cannot fire late |
+| Pause and RTL are served before everything else; RTL cancels a queued Arm, Start or Upload | Abort always wins |
+
+**FC requirements:** MAVLink 2 on the companion's port (for the fence and rally stores), `AUTO_OPTIONS` including 2, and a GCS (QGroundControl on the MK32) supplying the RC link and Remote ID operator data for arming (§8).
+
+**Bench testing with the props off:** after an RTL or LAND, the FC cannot detect a touchdown without props, so it stays armed. Disarm at the RC transmitter. Never run a Hub mission with the props on without a pilot ready at the RC.
 
 ---
 
@@ -772,59 +812,55 @@ The REST API accepts standard HTTP from any client:
 
 ### Dependencies
 
-```bash
-pip3 install requests aiohttp mavsdk dronecan python-socketio python-dotenv
-```
+Installed by the suite from `requirements-companion.txt`, pinned and verified at install time. Notably `mavsdk==3.17.4` is the legacy gRPC API. MAVSDK 4 is a different, incompatible API, and the services refuse to start with it.
 
 ### File Locations
 
 | Path | Purpose |
 |---|---|
-| `$HOME/quiver/forwarder.env` | Shared environment configuration |
-| `$HOME/quiver/raspberry_pi_client.py` | Hub client script |
-| `$HOME/quiver/telemetry_forwarder.py` | Telemetry forwarder script |
-| `$HOME/quiver/logs_ota_service.py` | Logs & OTA service script |
-| `$HOME/quiver/camera_stream_service.py` | Camera stream service script |
-| `$HOME/quiver/siyi_camera_controller.py` | SIYI camera controller script |
-| `/var/lib/quiver/fc_logs/` | Local FC log cache (FCLogSyncer) |
-| `/var/log/quiver/*.log` | Application logs |
-| `/etc/systemd/system/quiver-*.service` | Systemd service files |
-| `APM/scripts/net_webserver.lua` | FC: HTTP server for SD card access (port 8080) |
-| `APM/scripts/net_webserver_put.lua` | FC: HTTP PUT support for file uploads |
-| `APM/scripts/firmware_puller.lua` | FC: Firmware pull from companion HTTP server (OTA flash) |
+| `~/quiver/.env` | Shared companion configuration (every service) |
+| `~/quiver/*.py` | Companion services and `fc_tool.py` |
+| `~/quiver/companion-suite.manifest.json` | Installed suite version and file hashes |
+| `/etc/systemd/system/<unit>.service` | `quiver-hub-client`, `mavlink-router`, `telemetry-forwarder`, `logs-ota`, `hublink`, `mission-planner`, `go2rtc`, `siyi-camera`, `camera-stream` |
+| `/var/lib/quiver/fc_logs/` | Local FC log cache |
+| `~/fc-param-backups/` | FC parameter backups written by `fc_tool.py` |
+| `APM/scripts/net_webserver_put.lua` | FC: HTTP server for the SD card (port 8080) |
+
+Logs go to journald: `journalctl -u <unit>`.
 
 ### Useful Commands
 
 ```bash
-# Service management
-sudo systemctl status quiver-hub-client
-sudo systemctl restart telemetry-forwarder
+# Services
+sudo systemctl status quiver-hub-client mavlink-router mission-planner
 sudo journalctl -u logs-ota -f
+bash ~/quiver/diagnose_companion.sh
 
-# CAN bus
-sudo ip link set can0 up type can bitrate 1000000
-candump can0
+# FC
+python3 ~/quiver/fc_tool.py prearm
+python3 ~/quiver/fc_tool.py get NET_P1_PROTOCOL AUTO_OPTIONS MNT1_TYPE
 
-# MAVLink debugging
-mavproxy.py --master=udpin:0.0.0.0:14540
+# Router state (FC link, connected services)
+journalctl -u mavlink-router -n 5 --no-pager
 
-# Test Hub endpoint
-curl -X POST $QUIVER_HUB_URL/api/rest/health
+# Hub reachability from the Pi
+curl -s $HUB_URL/api/rest/health
 ```
 
-### MAVLink Connection Strings
+### MAVLink Connection Strings (MAVSDK)
 
-| Type | Connection String |
+| Use | Connection String |
 |---|---|
-| UDP (simulation) | `udpin://0.0.0.0:14540` |
-| Serial (direct) | `serial:///dev/ttyACM0:57600` |
-| TCP (network) | `tcp://192.168.144.51:5760` |
+| Companion services and tools (through the router) | `udpout://127.0.0.1:14550` |
+| Router upstream: FC network port | `tcp://192.168.144.51:5760` |
+| Router upstream: FC serial | `serial:///dev/ttyAMA0:921600` |
+| Simulation (SITL) | `udpin://0.0.0.0:14540` |
 
 ### Common DroneCAN Messages
 
 | Message | Data |
 |---|---|
-| `uavcan.equipment.power.BatteryInfo` | Voltage, current, temperature, SoC |
+| `uavcan.equipment.power.BatteryInfo` | Voltage, current, temperature, state of charge |
 | `uavcan.equipment.gnss.Fix` | GPS position, velocity, accuracy |
 | `uavcan.equipment.air_data.StaticPressure` | Barometric pressure |
 | `uavcan.equipment.ahrs.MagneticFieldStrength` | Magnetometer data |
