@@ -764,12 +764,12 @@ Progress streams to the UI (`firmware_progress`). Stuck or failed records can be
 | CPU, memory, disk (%) | `psutil` |
 | CPU temperature (°C) | `/sys/class/thermal/thermal_zone0/temp` |
 | Network interfaces (IP, bytes) | `psutil` |
-| Service states | `systemctl is-active` for `telemetry-forwarder`, `logs-ota`, `quiver-hub-client`, `camera-stream`, `siyi-camera` |
+| Service states | `systemctl show` (`ActiveState`) for every Quiver unit installed on the Pi: `quiver-hub-client`, `mavlink-router`, `telemetry-forwarder`, `logs-ota`, `hublink`, `mission-planner`, `go2rtc`, `siyi-camera`, `camera-stream`, `tailscale-funnel`. Units that are not installed are left out rather than shown as inactive |
 | FC web server health | HTTP GET `http://192.168.144.51:8080/` (reachable + latency) |
 
-**Step 2 — Stream service logs.** In the log stream view, pick a service (Telemetry Forwarder, Logs & OTA, Camera Stream, SIYI Camera, Hub Client) and start streaming. The companion runs `journalctl -u <service> -f` and streams the lines to the Hub (`log_stream_line` → `log_stream`).
+**Step 2 — Stream service logs.** In the log stream view, pick a service and start streaming. The choices are Telemetry Forwarder, Mission Planner, MAVLink Router, HubLink, Logs & OTA, Camera Stream, SIYI Camera, go2rtc and Hub Client. The companion runs `journalctl -u <service> -f` and streams the lines to the Hub (`log_stream_line` → `log_stream`). It streams Quiver units only and refuses any other unit name.
 
-The newer units (`mavlink-router`, `mission-planner`, `hublink`, `go2rtc`) are not yet in the diagnostics service grid or the stream selector. Check them on the Pi with `systemctl status` / `journalctl -u`, or with `diagnose_companion.sh`.
+Version note: the full unit list arrived after Hub v0.0.2 (Quiver Hub `dev`, commit `6452dfa`). On v0.0.2, the diagnostics grid and the stream selector cover only `telemetry-forwarder`, `logs-ota`, `quiver-hub-client`, `camera-stream` and `siyi-camera`. Check the other units on the Pi with `systemctl status` / `journalctl -u`, or with `diagnose_companion.sh`.
 
 ---
 
