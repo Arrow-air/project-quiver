@@ -568,3 +568,8 @@ rebar
 SKIPCHK
 tailnet
 unvalidated
+hublink
+PITCHYAW
+sendall
+splitlines
+udpout
