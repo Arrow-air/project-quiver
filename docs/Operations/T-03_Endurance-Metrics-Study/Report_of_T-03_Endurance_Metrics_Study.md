@@ -1,3 +1,9 @@
+---
+title: Report of T-03 Endurance Metrics Study
+Author: Dow Fisher KBM
+Status: valid
+---
+
 # Status
 
 Valid
