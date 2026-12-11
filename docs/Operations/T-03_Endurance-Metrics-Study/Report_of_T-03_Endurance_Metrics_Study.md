@@ -8,7 +8,7 @@ T-03 asks how long Quiver can fly at each takeoff mass, including the minutes av
 
 # Methodology
 
-The analysation introduced **"KAS UAV Viewer"**, which is an AI-programed experimental software dedicated to inspect data from multiple ArduPilot flight logs. 
+The analysis introduced **"KAS UAV Viewer"**, which is an AI-programed experimental software dedicated to inspect data from multiple ArduPilot flight logs. 
 KBM, who the person been assigned for this task, reviewed five flight logs in the 3D flight-scene visualization, manually select the start and end of each interval, assemble the sampling worksheet, and the software calculated the statistics from those selections. 
 
 Additionally, during the analyst workflow, an energy-accounting discrepancy has been revealed by comparing Tattu battery BMS and aircraft ESC readings for the same intervals.
