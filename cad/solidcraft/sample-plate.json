@@ -1,0 +1,423 @@
+{
+  "format": "solidcraft/92",
+  "name": "Sample Plate",
+  "units": "mm",
+  "params": [
+    {
+      "name": "width",
+      "expr": "80 mm",
+      "unit": "mm",
+      "comment": "plate width",
+      "model": false
+    },
+    {
+      "name": "depth",
+      "expr": "50 mm",
+      "unit": "mm",
+      "model": false
+    },
+    {
+      "name": "thickness",
+      "expr": "8 mm",
+      "unit": "mm",
+      "model": false
+    },
+    {
+      "name": "d1",
+      "expr": "width",
+      "unit": "mm",
+      "model": true
+    },
+    {
+      "name": "d2",
+      "expr": "depth",
+      "unit": "mm",
+      "model": true
+    }
+  ],
+  "features": [
+    {
+      "id": 1,
+      "name": "Base",
+      "suppressed": false,
+      "type": "sketch",
+      "plane": {
+        "type": "origin",
+        "name": "XY"
+      },
+      "sketch": {
+        "points": [
+          {
+            "id": "origin",
+            "pos": [0.0, 0.0],
+            "fixed": true
+          },
+          {
+            "id": "p1",
+            "pos": [0.0, 0.0],
+            "fixed": false
+          },
+          {
+            "id": "p2",
+            "pos": [80.0, 0.0],
+            "fixed": false
+          },
+          {
+            "id": "p3",
+            "pos": [80.0, 50.0],
+            "fixed": false
+          },
+          {
+            "id": "p4",
+            "pos": [0.0, 50.0],
+            "fixed": false
+          }
+        ],
+        "curves": [
+          {
+            "id": "l1",
+            "type": "line",
+            "a": 1,
+            "b": 2,
+            "construction": false
+          },
+          {
+            "id": "l2",
+            "type": "line",
+            "a": 2,
+            "b": 3,
+            "construction": false
+          },
+          {
+            "id": "l3",
+            "type": "line",
+            "a": 3,
+            "b": 4,
+            "construction": false
+          },
+          {
+            "id": "l4",
+            "type": "line",
+            "a": 4,
+            "b": 1,
+            "construction": false
+          }
+        ],
+        "constraints": [
+          {
+            "id": "k1",
+            "type": "horizontal",
+            "l": 0
+          },
+          {
+            "id": "k2",
+            "type": "horizontal",
+            "l": 2
+          },
+          {
+            "id": "k3",
+            "type": "vertical",
+            "l": 1
+          },
+          {
+            "id": "k4",
+            "type": "vertical",
+            "l": 3
+          },
+          {
+            "id": "k5",
+            "type": "coincident",
+            "p": 0,
+            "q": 1
+          },
+          {
+            "id": "k6",
+            "type": "length",
+            "l": 0,
+            "value": 80.0,
+            "param": "d1"
+          },
+          {
+            "id": "k7",
+            "type": "length",
+            "l": 1,
+            "value": 50.0,
+            "param": "d2"
+          }
+        ],
+        "counters": {
+          "k": 7,
+          "l": 4,
+          "p": 4
+        }
+      }
+    },
+    {
+      "id": 2,
+      "name": "Extrude1",
+      "suppressed": false,
+      "body_names": [
+        "Plate"
+      ],
+      "requested_body_names": [
+        "Plate"
+      ],
+      "param_names": [
+        "d3"
+      ],
+      "type": "extrude",
+      "sketch": 1,
+      "profiles": {
+        "type": "all"
+      },
+      "extent": {
+        "distance": "thickness",
+        "convention": "total_distance",
+        "direction": "positive"
+      },
+      "operation": "new_body"
+    },
+    {
+      "id": 3,
+      "name": "Fillet1",
+      "suppressed": false,
+      "param_names": [
+        "d4"
+      ],
+      "edge_refs": [
+        {
+          "dir": [0.0, 0.0, 1.0],
+          "min": [0.0, 0.0, 0.0],
+          "max": [80.0, 50.0, 8.0]
+        },
+        {
+          "dir": [0.0, 0.0, 1.0],
+          "min": [0.0, 0.0, 0.0],
+          "max": [80.0, 50.0, 8.0]
+        },
+        {
+          "dir": [0.0, 0.0, 1.0],
+          "min": [0.0, 0.0, 0.0],
+          "max": [80.0, 50.0, 8.0]
+        },
+        {
+          "dir": [0.0, 0.0, 1.0],
+          "min": [0.0, 0.0, 0.0],
+          "max": [80.0, 50.0, 8.0]
+        }
+      ],
+      "edge_names": [
+        "F2:side:l1|F2:side:l4",
+        "F2:side:l1|F2:side:l2",
+        "F2:side:l2|F2:side:l3",
+        "F2:side:l3|F2:side:l4"
+      ],
+      "type": "fillet",
+      "edges": [
+        [0.0, 0.0, 4.0],
+        [80.0, 0.0, 4.0],
+        [80.0, 50.0, 4.0],
+        [0.0, 50.0, 4.0]
+      ],
+      "radius": "6 mm",
+      "turn": "auto",
+      "overflow": "keep_edges"
+    },
+    {
+      "id": 4,
+      "name": "Holes",
+      "suppressed": false,
+      "type": "sketch",
+      "plane": {
+        "type": "origin",
+        "name": "XY"
+      },
+      "sketch": {
+        "points": [
+          {
+            "id": "origin",
+            "pos": [0.0, 0.0],
+            "fixed": true
+          },
+          {
+            "id": "c1.center",
+            "pos": [12.0, 25.0],
+            "fixed": false
+          },
+          {
+            "id": "c2.center",
+            "pos": [68.0, 25.0],
+            "fixed": false
+          }
+        ],
+        "curves": [
+          {
+            "id": "c1",
+            "type": "circle",
+            "c": 1,
+            "r": 4.0,
+            "construction": false
+          },
+          {
+            "id": "c2",
+            "type": "circle",
+            "c": 2,
+            "r": 4.0,
+            "construction": false
+          }
+        ],
+        "constraints": [],
+        "counters": {
+          "c": 2
+        }
+      }
+    },
+    {
+      "id": 5,
+      "name": "Holes",
+      "suppressed": false,
+      "param_names": [
+        "d5"
+      ],
+      "type": "extrude",
+      "sketch": 4,
+      "profiles": {
+        "type": "all"
+      },
+      "extent": {
+        "distance": "thickness",
+        "convention": "total_distance",
+        "direction": "positive"
+      },
+      "operation": "cut"
+    },
+    {
+      "id": 6,
+      "name": "Boss",
+      "suppressed": false,
+      "param_names": [
+        "d6"
+      ],
+      "type": "sketch",
+      "plane": {
+        "type": "offset",
+        "base": {
+          "type": "origin",
+          "name": "XY"
+        },
+        "distance": "thickness"
+      },
+      "sketch": {
+        "points": [
+          {
+            "id": "origin",
+            "pos": [0.0, 0.0],
+            "fixed": true
+          },
+          {
+            "id": "c1.center",
+            "pos": [40.0, 25.0],
+            "fixed": false
+          }
+        ],
+        "curves": [
+          {
+            "id": "c1",
+            "type": "circle",
+            "c": 1,
+            "r": 12.0,
+            "construction": false
+          }
+        ],
+        "constraints": [],
+        "counters": {
+          "c": 1
+        }
+      }
+    },
+    {
+      "id": 7,
+      "name": "Boss",
+      "suppressed": false,
+      "param_names": [
+        "d7"
+      ],
+      "type": "extrude",
+      "sketch": 6,
+      "profiles": {
+        "type": "all"
+      },
+      "extent": {
+        "distance": "14",
+        "convention": "total_distance",
+        "direction": "positive"
+      },
+      "operation": "join"
+    },
+    {
+      "id": 8,
+      "name": "Bore",
+      "suppressed": false,
+      "param_names": [
+        "d8"
+      ],
+      "type": "sketch",
+      "plane": {
+        "type": "offset",
+        "base": {
+          "type": "origin",
+          "name": "XY"
+        },
+        "distance": "thickness + 14 mm"
+      },
+      "sketch": {
+        "points": [
+          {
+            "id": "origin",
+            "pos": [0.0, 0.0],
+            "fixed": true
+          },
+          {
+            "id": "c1.center",
+            "pos": [40.0, 25.0],
+            "fixed": false
+          }
+        ],
+        "curves": [
+          {
+            "id": "c1",
+            "type": "circle",
+            "c": 1,
+            "r": 6.0,
+            "construction": false
+          }
+        ],
+        "constraints": [],
+        "counters": {
+          "c": 1
+        }
+      }
+    },
+    {
+      "id": 9,
+      "name": "Bore",
+      "suppressed": false,
+      "param_names": [
+        "d9"
+      ],
+      "type": "extrude",
+      "sketch": 8,
+      "profiles": {
+        "type": "all"
+      },
+      "extent": {
+        "distance": "thickness + 14 mm",
+        "convention": "total_distance",
+        "direction": "negative"
+      },
+      "operation": "cut"
+    }
+  ],
+  "next_id": 10,
+  "next_component_color_index": 0
+}
