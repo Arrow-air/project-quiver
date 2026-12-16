@@ -452,6 +452,7 @@ Snapeda
 socketcan
 socketio
 SOIC
+solidcraft
 sortmark
 SPST
 SSHL
