@@ -5,7 +5,7 @@
   "params": [
     {
       "name": "width",
-      "expr": "80 mm",
+      "expr": "96 mm",
       "unit": "mm",
       "comment": "plate width",
       "model": false
@@ -59,12 +59,12 @@
           },
           {
             "id": "p2",
-            "pos": [80.0, 0.0],
+            "pos": [96.0, 0.0],
             "fixed": false
           },
           {
             "id": "p3",
-            "pos": [80.0, 50.0],
+            "pos": [96.0, 50.0],
             "fixed": false
           },
           {
@@ -134,7 +134,7 @@
             "id": "k6",
             "type": "length",
             "l": 0,
-            "value": 80.0,
+            "value": 96.0,
             "param": "d1"
           },
           {
