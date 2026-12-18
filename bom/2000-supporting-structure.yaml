@@ -116,3 +116,7 @@ items:
       - name: McMaster-Carr
         part_number: 6082A11
         url: https://www.mcmaster.com/6082A11/
+      - name: Protex (EU)
+        part_number: 21-1785SS + 01-1785SS catchplate
+        url: https://protex.com/
+    notes: EU builds can use the Protex latch with its separate catchplate (about €7.53 per set, Dec 2026). Julius confirmed it is the correct part on his build.
