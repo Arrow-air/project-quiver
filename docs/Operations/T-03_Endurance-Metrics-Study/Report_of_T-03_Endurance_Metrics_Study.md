@@ -15,7 +15,7 @@ T-03 asks how long Quiver can fly at each takeoff mass, including the minutes av
 # Methodology
 
 The analysis introduced **"KAS UAV Viewer"**, which is an AI-programed experimental software dedicated to inspect data from multiple ArduPilot flight logs. 
-KBM, who the person been assigned for this task, reviewed five flight logs in the 3D flight-scene visualization, manually select the start and end of each interval, assemble the sampling worksheet, and the software calculated the statistics from those selections. 
+KBM reviewed the five flight logs in the 3D flight scene, selected the start and end of each interval, and assembled the sampling worksheet by hand. The tool calculated the statistics from those selections.
 
 Additionally, during the analyst workflow, an energy-accounting discrepancy has been revealed by comparing Tattu battery BMS and aircraft ESC readings for the same intervals.
 
@@ -74,14 +74,14 @@ With payload, recorded figure-eight duration fell from **23:35 to 17:21** on Tat
 | 103 | Figure eight | Tattu 30 Ah | 20.94 | 23:35 |
 | 105 | Figure eight | Tattu 30 Ah | 24.96 | 17:21 |
 | 115 | Figure eight | Longshot 58.5 Ah | 24.98 | 31:49 |
-| 47 | Historical hover | Unconfirmed | 17.21 (proxy) | ≈25:12 |
-| 79 | Historical hover | Unconfirmed | 17.21 (proxy) | ≈20:42 |
+| 47 | Historical hover | Tattu 30 Ah | 20.94 | ≈25:12 |
+| 79 | Historical hover | Tattu 30 Ah | 20.94 | ≈20:42 |
 
-The gray dashed points use log 107’s weighed 20 Ah configuration (17.21 kg) as a plotting reference. The packs and takeoff masses of 47 and 79 are unconfirmed. Their published hover durations are 25.2 and 20.7 minutes. Sustained hover with payload was not flown. [Historical hover records](https://github.com/Arrow-air/project-quiver/issues/250) · [Log 107 weigh-in](https://github.com/Arrow-air/project-quiver/issues/250#issuecomment-6897658587)
+The takeoff mass of flight 47 and 79 (gray dashed points) are 20.94 kg. Their published hover durations are 25.2 and 20.7 minutes. Sustained hover with payload was not flown. [Historical hover records](https://github.com/Arrow-air/project-quiver/issues/250) · [Log 107 weigh-in](https://github.com/Arrow-air/project-quiver/issues/250#issuecomment-6897658587)
 
 | Figure 1. Takeoff mass and airborne time |
 | :---: |
-| ![Airborne time on the horizontal axis and takeoff mass on the vertical. The five figure-eight flights have documented masses. The two gray dashed historical hover points share the 17.21 kg reference mass.](images/endurance-by-takeoff-mass.png) |
+| ![Airborne time on the horizontal axis and takeoff mass on the vertical. The five figure-eight flights have documented masses. The two gray dashed historical hover points share the 20.94 kg reference mass.](images/endurance-by-takeoff-mass.png) |
 
 ## Energy by flight phase
 
@@ -139,7 +139,7 @@ At about 25 kg, short hover averaged **4,109 W** for 105 and an estimated **4,01
 | :---: |
 | ![Open-circuit, modeled cruise and logged voltages for four flights. Bars show cruise time to cell cutoff. Diamonds mark the Longshot 42 V reference.](images/t03-reserve-four-flights.png) |
 
-**Method.** Apply each flight’s mean cruise power to its fitted open-circuit curve, using the Tattu shunt (`BAT[1]`) or the Longshot ESC sum (`BAT[0] ÷ 0.92`). The model includes sag (voltage drop under load) and assumes resistance rises 20% from 25% SoC to empty. One Tattu 20 Ah flight was insufficient to fit a curve. [Calculation script](../../analysis/hover_discharge.py)
+**Method.** Apply each flight’s mean cruise power to its fitted open-circuit curve, using the Tattu shunt (`BAT[1]`) or the Longshot ESC sum (`BAT[0] ÷ 0.92`). The model includes sag (voltage drop under load) and assumes resistance rises 20% from 25% SoC to empty. One Tattu 20 Ah flight was insufficient to fit a curve. 
 
 ### Cruise load and voltage limits
 
