@@ -43,6 +43,7 @@ Balmorhea
 Bambu
 Bambulab
 Baro
+ΔBAT
 BAUDRATE
 Baudrate
 behaviour
@@ -154,6 +155,7 @@ ELRS
 ENABL
 endangle
 ENIG
+Enrg
 errrks
 esptool
 Eurostyle
@@ -193,6 +195,8 @@ GNDCLR
 GNSS
 GPIO
 GPIOs
+Grepow
+GRPA
 GTRA
 GWADDR
 hcols
